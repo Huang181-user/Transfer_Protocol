@@ -11,156 +11,111 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <android/log.h>
-#include <stdarg.h>
 #include "ikcp.h"
 #include "crypto_box.h"
+#include "rpc_quic/msquic_client.h"
+#include "system/sys_utils.hpp"
+#include "rpc_client/vfs_packet.h"
 
-// =====================================================================
-// 🔥 HỆ THỐNG LOG KÈM REALTIME ĐỂ SIÊU GỠ LỖI (HUANG_C++_CORE)
-// =====================================================================
+// 🚀 HỆ THỐNG LOG THỜI GIAN THỰC ĐẾN TỪNG MILISECOND
 static void real_log(int prio, const char* fmt, ...) {
-    auto now = std::chrono::system_clock::now();
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-    char buf[4096];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-    __android_log_print(prio, "HUANG_C++_CORE", "[REALTIME: %lld ms] %s", (long long)ms, buf);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    char buf[4096]; va_list args; va_start(args, fmt); vsnprintf(buf, sizeof(buf), fmt, args); va_end(args);
+    __android_log_print(prio, "HUANG_C++_CORE", "[%lld ms] %s", (long long)ms, buf);
 }
 #define LOGI(...) real_log(ANDROID_LOG_INFO, __VA_ARGS__)
 #define LOGE(...) real_log(ANDROID_LOG_ERROR, __VA_ARGS__)
-
-// =====================================================================
-// 🔥 CHE GIẤU ĐƯỜNG DẪN C++ KHÔNG DÙNG REGEX
-// =====================================================================
-static std::string mask_sensitive_path(const std::string& path) {
-    if (path.empty()) return path;
-    size_t last_slash = path.find_last_of('/');
-    if (last_slash == std::string::npos || last_slash == 0) {
-        return path;
-    }
-    std::string filename = path.substr(last_slash + 1);
-    return "/***/***/" + filename;
-}
+#define LOGW(...) real_log(ANDROID_LOG_WARN, __VA_ARGS__)
 
 static int g_socket_fd = -1;
 static ikcpcb* g_kcp = nullptr;
 static std::string g_master_key;
 static struct sockaddr_in g_server_addr;
 
-static std::thread g_recv_thread;
-static std::thread g_update_thread;
-static std::atomic<bool> g_running{false};
+static std::thread g_recv_thread, g_update_thread;
+std::atomic<bool> g_running{false};
 static std::atomic<uint32_t> g_req_id{0};
 static uint32_t g_client_id = 0;
-
 static std::mutex g_kcp_mutex;
-static std::mutex g_promise_mutex;
 
-struct RequestWait {
-    std::vector<uint8_t> data;
-    bool done = false;
-    std::condition_variable cv;
-};
-static std::map<uint64_t, std::shared_ptr<RequestWait>> g_pending_requests;
+// 🔥 XÓA CHỮ STATIC ĐỂ LUỒNG QUIC CÓ THỂ XÀI KÉ KHO PROMISE NÀY
+struct RequestWait { std::vector<uint8_t> data; bool done = false; bool success = true; std::condition_variable cv; };
+std::map<uint64_t, std::shared_ptr<RequestWait>> g_pending_requests;
+std::mutex g_promise_mutex;
 
-// 🔥 DÙNG SENDTO THAY VÌ SEND ĐỂ KẾT NỐI KHÔNG BỊ TRÓI CỨNG KHI ĐỔI MẠNG
 static int udp_output(const char *buf, int len, ikcpcb *kcp, void *user) {
     if (g_socket_fd >= 0) {
-        sendto(g_socket_fd, buf, len, 0, (struct sockaddr*)&g_server_addr, sizeof(g_server_addr));
+        ssize_t sent = sendto(g_socket_fd, buf, len, 0, (struct sockaddr*)&g_server_addr, sizeof(g_server_addr));
+        if (sent < 0) {
+            LOGE("❌ [UDP-OUT] LỖI GỬI MẠNG: %s (errno=%d)", strerror(errno), errno);
+        }
     }
     return 0;
 }
 
 static void kcp_update_loop() {
-    auto last_heartbeat = std::chrono::steady_clock::now();
+    auto last_hb = std::chrono::steady_clock::now();
     while (g_running) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         auto now = std::chrono::steady_clock::now();
-        bool send_ping = false;
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_heartbeat).count() >= 10) {
-            send_ping = true;
-            last_heartbeat = now;
-        }
-
-        std::lock_guard<std::mutex> lock(g_kcp_mutex);
-        if (g_kcp && g_running) {
-            if (send_ping) {
-                std::vector<uint8_t> vfs_packet;
-                uint32_t magic = 0x5A484941;
-                uint64_t reqId = 0;
-                uint64_t offset = 0;
-                uint32_t data_len = 0;
-                uint16_t path_len = 0;
-
-                vfs_packet.insert(vfs_packet.end(), (uint8_t*)&magic, ((uint8_t*)&magic) + 4);
-                vfs_packet.push_back(0x00); // OP_PING
-                vfs_packet.insert(vfs_packet.end(), (uint8_t*)&reqId, ((uint8_t*)&reqId) + 8);
-                vfs_packet.insert(vfs_packet.end(), (uint8_t*)&offset, ((uint8_t*)&offset) + 8);
-                vfs_packet.insert(vfs_packet.end(), (uint8_t*)&data_len, ((uint8_t*)&data_len) + 4);
-                vfs_packet.insert(vfs_packet.end(), (uint8_t*)&path_len, ((uint8_t*)&path_len) + 2);
-
-                std::vector<uint8_t> ciphertext;
-                if (CryptoBox::encrypt_payload(vfs_packet, g_master_key, ciphertext)) {
-                    ikcp_send(g_kcp, (const char*)ciphertext.data(), ciphertext.size());
-                    LOGI("💓 [Heartbeat] Đã bơm máu 10s cho đường truyền KCP!");
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_hb).count() >= 10) {
+            last_hb = now;
+            std::lock_guard<std::mutex> lock(g_kcp_mutex);
+            if (g_kcp && g_running) {
+                std::vector<uint8_t> pkt(27, 0); uint32_t magic = 0x5A484941; memcpy(&pkt[0], &magic, 4); pkt[4] = 0x00;
+                std::vector<uint8_t> cipher;
+                if (CryptoBox::encrypt_payload(pkt, g_master_key, cipher)) {
+                    ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size());
+                    LOGI("💓 [KCP-PING] Đã bơm nhịp tim Ping giữ mạng!");
                 }
             }
-
-            uint32_t current_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count() & 0xFFFFFFFF;
-            ikcp_update(g_kcp, current_ms);
+        }
+        std::lock_guard<std::mutex> lock(g_kcp_mutex);
+        if (g_kcp && g_running) {
+            uint32_t current_clock = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() & 0xFFFFFFFF;
+            ikcp_update(g_kcp, current_clock);
         }
     }
 }
 
 static void kcp_recv_loop() {
-    uint8_t udp_buffer[65535];
-    std::vector<uint8_t> kcp_payload(6 * 1024 * 1024);
-
+    uint8_t buf[65535]; std::vector<uint8_t> kcp_payload(6 * 1024 * 1024);
+    LOGI("🎧 [KCP-RECV] Bắt đầu luồng lắng nghe UDP trên Socket fd = %d...", g_socket_fd);
     while (g_running) {
-        struct timeval tv;
-        tv.tv_sec = 0; tv.tv_usec = 100000;
-        setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        struct sockaddr_in src_addr;
-        socklen_t src_len = sizeof(src_addr);
-        int n = recvfrom(g_socket_fd, udp_buffer, sizeof(udp_buffer), 0, (struct sockaddr*)&src_addr, &src_len);
+        struct timeval tv{0, 100000}; setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in src; socklen_t len = sizeof(src);
+        int n = recvfrom(g_socket_fd, buf, sizeof(buf), 0, (struct sockaddr*)&src, &len);
 
         if (n > 0) {
             std::lock_guard<std::mutex> lock(g_kcp_mutex);
             if (g_kcp && g_running) {
-                ikcp_input(g_kcp, (const char*)udp_buffer, n);
-
+                int ret = ikcp_input(g_kcp, (const char*)buf, n);
                 while (true) {
-                    int peek_size = ikcp_peeksize(g_kcp);
-                    if (peek_size < 0) break;
+                    int p_size = ikcp_peeksize(g_kcp);
+                    if (p_size < 0) break;
+                    if (p_size > kcp_payload.size()) kcp_payload.resize(p_size + 1024 * 1024);
+                    int r_len = ikcp_recv(g_kcp, (char*)kcp_payload.data(), kcp_payload.size());
+                    if (r_len < 0) break;
 
-                    if (peek_size > kcp_payload.size()) {
-                        kcp_payload.resize(peek_size + 1024 * 1024);
-                    }
-
-                    int read_len = ikcp_recv(g_kcp, (char*)kcp_payload.data(), kcp_payload.size());
-                    if (read_len < 0) break;
-
-                    std::vector<uint8_t> ciphertext(kcp_payload.data(), kcp_payload.data() + read_len);
-                    std::vector<uint8_t> plaintext;
-
-                    if (CryptoBox::decrypt_payload(ciphertext, g_master_key, plaintext)) {
-                        if (plaintext.size() >= 27 && plaintext[4] != 0xFF) {
-                            uint64_t session_id = 0;
-                            memcpy(&session_id, &plaintext[5], 8);
-
-                            if (session_id == 0) continue;
+                    std::vector<uint8_t> cipher(kcp_payload.data(), kcp_payload.data() + r_len), plain;
+                    if (CryptoBox::decrypt_payload(cipher, g_master_key, plain)) {
+                        if (plain.size() >= 27) {
+                            uint64_t sess_id = 0; memcpy(&sess_id, &plain[5], 8);
+                            uint8_t opcode = plain[4];
+                            if (sess_id == 0) continue;
 
                             std::lock_guard<std::mutex> plock(g_promise_mutex);
-                            auto it = g_pending_requests.find(session_id);
+                            auto it = g_pending_requests.find(sess_id);
                             if (it != g_pending_requests.end()) {
-                                it->second->data = std::vector<uint8_t>(plaintext.begin() + 27, plaintext.end());
+                                if (opcode == 0xFF) {
+                                    LOGE("💀 [KCP-RECV] Server báo lỗi OP_ERROR (0xFF) cho SessionID %llu", sess_id);
+                                    it->second->success = false;
+                                } else {
+                                    it->second->success = true;
+                                    it->second->data = std::vector<uint8_t>(plain.begin() + 27, plain.end());
+                                }
                                 it->second->done = true;
-                                it->second->cv.notify_one();
+                                it->second->cv.notify_all();
                             }
                         }
                     }
@@ -168,182 +123,151 @@ static void kcp_recv_loop() {
             }
         }
     }
+    LOGI("🛑 [KCP-RECV] Luồng lắng nghe UDP đã đóng hoàn toàn.");
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_example_transfer_1server_KcpNative_initKcp(
-        JNIEnv *env, jobject thiz,
-        jstring serverIp, jint port, jstring masterKey, jint mtu,
-        jint nodelay, jint interval, jint resend, jint nc, jint sndWnd, jint rcvWnd
-) {
-    if (g_running) return JNI_TRUE;
+std::vector<uint8_t> build_vfs_packet(uint8_t opcode, uint64_t session_id, uint64_t offset, uint32_t data_len, const char* c_path, jbyte* c_data) {
+    uint16_t path_len = strlen(c_path);
+    std::vector<uint8_t> pkt; pkt.reserve(27 + path_len + data_len); uint32_t magic = 0x5A484941;
+    pkt.insert(pkt.end(), (uint8_t*)&magic, ((uint8_t*)&magic) + 4);
+    pkt.push_back(opcode);
+    pkt.insert(pkt.end(), (uint8_t*)&session_id, ((uint8_t*)&session_id) + 8);
+    pkt.insert(pkt.end(), (uint8_t*)&offset, ((uint8_t*)&offset) + 8);
+    pkt.insert(pkt.end(), (uint8_t*)&data_len, ((uint8_t*)&data_len) + 4);
+    pkt.insert(pkt.end(), (uint8_t*)&path_len, ((uint8_t*)&path_len) + 2);
+    pkt.insert(pkt.end(), c_path, c_path + path_len);
+    if (c_data && data_len > 0 && opcode != 0x03) pkt.insert(pkt.end(), c_data, c_data + data_len);
+    return pkt;
+}
 
-    if (g_client_id == 0) {
-        srand(time(NULL));
-        g_client_id = (uint32_t)(std::chrono::system_clock::now().time_since_epoch().count() & 0xFFFFFFFF);
-        if (g_client_id == 0) g_client_id = 1;
-    }
+extern "C" JNIEXPORT jint JNICALL Java_com_example_transfer_1server_ZhiAuthNative_discoverMtu(JNIEnv *env, jobject thiz, jstring ip) {
+    const char* c_ip = env->GetStringUTFChars(ip, 0); int mtu = SysUtils::discover_best_huang_mtu(c_ip); env->ReleaseStringUTFChars(ip, c_ip); return mtu;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_transfer_1server_ZhiAuthNative_getDeviceIps(JNIEnv *env, jobject thiz) {
+    std::string lan = "NONE", ts = "NONE"; SysUtils::auto_detect_ips(lan, ts);
+    if (lan.empty()) lan = "NONE"; if (ts.empty()) ts = "NONE";
+    std::string res = lan + "|" + ts; return env->NewStringUTF(res.c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthNative_initMsQuic(JNIEnv *env, jobject thiz, jstring ip, jint auth_port, jint data_port) {
+    const char* c_ip = env->GetStringUTFChars(ip, 0); bool res = MsQuicClient::initialize(c_ip, auth_port, data_port); env->ReleaseStringUTFChars(ip, c_ip); return res ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_transfer_1server_ZhiAuthNative_authMsQuic(JNIEnv *env, jobject thiz, jstring payload) {
+    const char* c_payload = env->GetStringUTFChars(payload, 0); std::string res = MsQuicClient::auth_sync(c_payload); env->ReleaseStringUTFChars(payload, c_payload); return env->NewStringUTF(res.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_shutdownQuic(JNIEnv *env, jobject thiz) { MsQuicClient::shutdown(); }
+
+extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_shutdownKcp(JNIEnv *env, jobject thiz);
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthNative_initKcp(JNIEnv *env, jobject thiz, jstring serverIp, jint port, jstring masterKey, jint mtu, jint nodelay, jint interval, jint resend, jint nc, jint sndWnd, jint rcvWnd) {
+    LOGI("🚀 [KCP-INIT] YÊU CẦU NỔ MÁY C++ KCP ENGINE...");
+    if (g_running) Java_com_example_transfer_1server_ZhiAuthNative_shutdownKcp(env, thiz);
+    g_client_id = (uint32_t)(std::chrono::system_clock::now().time_since_epoch().count() & 0xFFFFFFFF) ?: 1;
 
     const char *ip = env->GetStringUTFChars(serverIp, 0);
-    const char *mk = env->GetStringUTFChars(masterKey, 0);
-    g_master_key = mk;
+    const char *c_mk = env->GetStringUTFChars(masterKey, 0);
+    g_master_key = std::string(c_mk);
+
     CryptoBox::initialize();
-
     g_socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int rcv_buf = 16777216; setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
+    memset(&g_server_addr, 0, sizeof(g_server_addr)); g_server_addr.sin_family = AF_INET; g_server_addr.sin_port = htons(port); inet_pton(AF_INET, ip, &g_server_addr.sin_addr);
+    g_kcp = ikcp_create(0x11223344, nullptr); g_kcp->output = udp_output;
 
-    int rcv_buf_size = 16777216;
-    setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf_size, sizeof(rcv_buf_size));
-
-    memset(&g_server_addr, 0, sizeof(g_server_addr));
-    g_server_addr.sin_family = AF_INET;
-    g_server_addr.sin_port = htons(port);
-    inet_pton(AF_INET, ip, &g_server_addr.sin_addr);
-
-    // ĐÃ GỠ BỎ LỆNH CONNECT() ÉP CỨNG ĐỂ UDP LINH HOẠT ĐỔI MẠNG
-
-    g_kcp = ikcp_create(0x11223344, nullptr);
-    g_kcp->output = udp_output;
-
-    ikcp_nodelay(g_kcp, nodelay, interval, resend, nc);
-    ikcp_wndsize(g_kcp, sndWnd, rcvWnd);
-    ikcp_setmtu(g_kcp, mtu - 107);
-
-    g_running = true;
-    g_recv_thread = std::thread(kcp_recv_loop);
-    g_update_thread = std::thread(kcp_update_loop);
-
-    LOGI("🚀 C++ NDK ENGINE KÍCH HOẠT THÀNH CÔNG! ĐÃ CONNECT SOCKET CHỐNG RỚT GÓI.");
-    LOGI("📊 [KCP TUNING DYNAMIC] NoDelay=%d, Interval=%dms, Resend=%d, NC=%d, SND_WND=%d, RCV_WND=%d | MTU=%d",
-         nodelay, interval, resend, nc, sndWnd, rcvWnd, mtu);
+    // 🔥 ĐÃ VÁ LỖI MTU Ở ĐÂY
+    int safe_mtu = (mtu > 100) ? (mtu - 56) : 1350;
+    ikcp_nodelay(g_kcp, nodelay, interval, resend, nc); ikcp_wndsize(g_kcp, sndWnd, rcvWnd); ikcp_setmtu(g_kcp, safe_mtu);
+    g_running = true; g_recv_thread = std::thread(kcp_recv_loop); g_update_thread = std::thread(kcp_update_loop);
+    LOGI("🔥 [KCP-INIT] ĐÃ LÊN NÒNG! Đích: %s:%d | MTU: %d", ip, port, safe_mtu);
 
     env->ReleaseStringUTFChars(serverIp, ip);
-    env->ReleaseStringUTFChars(masterKey, mk);
+    env->ReleaseStringUTFChars(masterKey, c_mk);
     return JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_example_transfer_1server_KcpNative_sendRawKcp(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data) {
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawKcp(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data) {
     if (!g_running) return nullptr;
+    const char *c_path = env->GetStringUTFChars(path, 0); jbyte* c_data = data ? env->GetByteArrayElements(data, 0) : nullptr;
+    uint32_t data_len = data ? env->GetArrayLength(data) : (opcode == 0x03 ? reqLen : 0);
+    uint64_t sid = ((uint64_t)g_client_id << 32) | (++g_req_id);
 
-    const char *c_path = env->GetStringUTFChars(path, 0);
-    uint16_t path_len = strlen(c_path);
-    uint32_t data_len = 0;
-    jbyte* c_data = nullptr;
+    std::vector<uint8_t> pkt = build_vfs_packet(opcode, sid, offset, data_len, c_path, c_data);
+    env->ReleaseStringUTFChars(path, c_path); if (data) env->ReleaseByteArrayElements(data, c_data, JNI_ABORT);
 
-    if (data != nullptr) {
-        data_len = env->GetArrayLength(data);
-        c_data = env->GetByteArrayElements(data, 0);
-    }
-    if (opcode == 0x03) data_len = reqLen;
-
-    uint32_t current_req = ++g_req_id;
-    uint64_t session_id = ((uint64_t)g_client_id << 32) | current_req;
-
-    std::string masked_path = mask_sensitive_path(c_path);
-    LOGI("📤 [SEND] Opcode: 0x%02X | Path: %s | SessionID: %llu | Size: %d", opcode, masked_path.c_str(), session_id, data_len);
-
-    std::vector<uint8_t> vfs_packet;
-    uint32_t magic = 0x5A484941;
-    vfs_packet.insert(vfs_packet.end(), (uint8_t*)&magic, ((uint8_t*)&magic) + 4);
-    vfs_packet.push_back(opcode);
-    vfs_packet.insert(vfs_packet.end(), (uint8_t*)&session_id, ((uint8_t*)&session_id) + 8);
-    vfs_packet.insert(vfs_packet.end(), (uint8_t*)&offset, ((uint8_t*)&offset) + 8);
-    vfs_packet.insert(vfs_packet.end(), (uint8_t*)&data_len, ((uint8_t*)&data_len) + 4);
-    vfs_packet.insert(vfs_packet.end(), (uint8_t*)&path_len, ((uint8_t*)&path_len) + 2);
-    vfs_packet.insert(vfs_packet.end(), c_path, c_path + path_len);
-
-    if (data != nullptr && opcode != 0x03) {
-        vfs_packet.insert(vfs_packet.end(), c_data, c_data + data_len);
-    }
-
-    env->ReleaseStringUTFChars(path, c_path);
-    if (data != nullptr) env->ReleaseByteArrayElements(data, c_data, JNI_ABORT);
-
-    std::vector<uint8_t> ciphertext;
-    if (!CryptoBox::encrypt_payload(vfs_packet, g_master_key, ciphertext)) return nullptr;
+    std::vector<uint8_t> cipher;
+    if (!CryptoBox::encrypt_payload(pkt, g_master_key, cipher)) return nullptr;
 
     auto waiter = std::make_shared<RequestWait>();
-    {
-        std::lock_guard<std::mutex> lock(g_promise_mutex);
-        g_pending_requests[session_id] = waiter;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_kcp_mutex);
-        if (g_kcp) {
-            ikcp_send(g_kcp, (const char*)ciphertext.data(), ciphertext.size());
-            ikcp_flush(g_kcp);
-        }
-    }
+    { std::lock_guard<std::mutex> lock(g_promise_mutex); g_pending_requests[sid] = waiter; }
+    { std::lock_guard<std::mutex> lock(g_kcp_mutex); if (g_kcp) { ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size()); ikcp_flush(g_kcp); } }
 
     std::unique_lock<std::mutex> wait_lock(g_promise_mutex);
     if (waiter->cv.wait_for(wait_lock, std::chrono::seconds(5), [&]{ return waiter->done; })) {
-        g_pending_requests.erase(session_id);
-
-        // 🔥 KIỂM TRA CỜ FAIL-FAST:
-        if (waiter->data.empty()) {
-            LOGE("❌ [FAIL-FAST] Hủy gói SessionID %llu do OS báo Roaming đổi mạng!", session_id);
-            return nullptr;
-        }
-
-        jbyteArray retArray = env->NewByteArray(waiter->data.size());
-        env->SetByteArrayRegion(retArray, 0, waiter->data.size(), (jbyte*)waiter->data.data());
-        return retArray;
+        g_pending_requests.erase(sid);
+        if (!waiter->success) return nullptr;
+        jbyteArray ret = env->NewByteArray(waiter->data.size());
+        if (!waiter->data.empty()) env->SetByteArrayRegion(ret, 0, waiter->data.size(), (jbyte*)waiter->data.data());
+        return ret;
     } else {
-        g_pending_requests.erase(session_id);
-        LOGE("❌ [TIMEOUT] Lệnh 0x%02X SessionID %llu mất tín hiệu sau 5s!", opcode, session_id);
+        LOGE("⏰ [KCP-SEND] TIMEOUT 5s! Không thấy Server trả lời SessionID %llu", sid);
+        g_pending_requests.erase(sid);
         return nullptr;
     }
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_transfer_1server_KcpNative_shutdownKcp(JNIEnv *env, jobject thiz) {
-    LOGI("🛑 Chuẩn bị Shutdown KCP, đánh thức các luồng đang đợi...");
-    g_running = false;
+// 🔥 HÀM ĐẶC TRỊ CHO QUIC VFS ĐỂ TRÁNH DEADLOCK (CŨNG DÙNG CHUNG KHO PROMISE CỦA KCP)
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawQuic(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data) {
+    if (!g_running) return nullptr;
+    const char *c_path = env->GetStringUTFChars(path, 0);
+    jbyte* c_data = data ? env->GetByteArrayElements(data, 0) : nullptr;
+    uint32_t data_len = data ? env->GetArrayLength(data) : (opcode == 0x03 ? reqLen : 0);
+    uint64_t sid = ((uint64_t)g_client_id << 32) | (++g_req_id);
 
-    {
-        std::lock_guard<std::mutex> lock(g_promise_mutex);
-        for (auto& pair : g_pending_requests) {
-            pair.second->done = true;
-            pair.second->cv.notify_all();
-        }
+    std::vector<uint8_t> pkt = build_vfs_packet(opcode, sid, offset, data_len, c_path, c_data);
+    env->ReleaseStringUTFChars(path, c_path);
+    if (data) env->ReleaseByteArrayElements(data, c_data, JNI_ABORT);
+
+    auto waiter = std::make_shared<RequestWait>();
+    { std::lock_guard<std::mutex> lock(g_promise_mutex); g_pending_requests[sid] = waiter; }
+
+    // Gửi bất đồng bộ (trả về true liền) để thả luồng cho QUIC rảnh tay hứng tín hiệu phản hồi
+    if (!MsQuicClient::send_vfs_async(pkt, sid)) {
+        LOGE("💀 [QUIC-SEND] MsQuic bắn gói tin thất bại!");
+        g_pending_requests.erase(sid);
+        return nullptr;
     }
 
-    if (g_recv_thread.joinable()) g_recv_thread.join();
-    if (g_update_thread.joinable()) g_update_thread.join();
-
-    std::lock_guard<std::mutex> lock(g_kcp_mutex);
-    if (g_kcp) { ikcp_release(g_kcp); g_kcp = nullptr; }
-    if (g_socket_fd >= 0) { close(g_socket_fd); g_socket_fd = -1; }
-    LOGI("🛑 SHUTDOWN C++ KCP ENGINE HOÀN TOÀN!");
+    std::unique_lock<std::mutex> wait_lock(g_promise_mutex);
+    if (waiter->cv.wait_for(wait_lock, std::chrono::seconds(5), [&]{ return waiter->done; })) {
+        g_pending_requests.erase(sid);
+        if (!waiter->success) return nullptr;
+        jbyteArray ret = env->NewByteArray(waiter->data.size());
+        if (!waiter->data.empty()) env->SetByteArrayRegion(ret, 0, waiter->data.size(), (jbyte*)waiter->data.data());
+        return ret;
+    } else {
+        LOGE("⏰ [QUIC-SEND] TIMEOUT 5s! Không thấy Server trả lời SessionID %llu", sid);
+        g_pending_requests.erase(sid);
+        return nullptr;
+    }
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_transfer_1server_KcpNative_reconnectSocket(JNIEnv *env, jobject thiz) {
+extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_shutdownKcp(JNIEnv *env, jobject thiz) {
+    LOGI("🛑 [KCP-SHUTDOWN] Đang dập tắt Engine...");
+    g_running = false;
+    { std::lock_guard<std::mutex> lock(g_promise_mutex); for (auto& p : g_pending_requests) { p.second->done = true; p.second->cv.notify_all(); } }
+    if (g_recv_thread.joinable()) g_recv_thread.join(); if (g_update_thread.joinable()) g_update_thread.join();
+    std::lock_guard<std::mutex> lock(g_kcp_mutex); if (g_kcp) { ikcp_release(g_kcp); g_kcp = nullptr; }
+    if (g_socket_fd >= 0) { close(g_socket_fd); g_socket_fd = -1; }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_reconnectSocket(JNIEnv *env, jobject thiz) {
     if (!g_running) return;
-    LOGI("📡 [ROAMING] Bắt đầu Tái sinh Socket UDP và kích hoạt Fail-Fast...");
-
-    {
-        std::lock_guard<std::mutex> lock(g_kcp_mutex);
-        if (g_socket_fd >= 0) {
-            close(g_socket_fd);
-            g_socket_fd = -1;
-        }
-        g_socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (g_socket_fd >= 0) {
-            int rcv_buf_size = 16777216;
-            setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf_size, sizeof(rcv_buf_size));
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_promise_mutex);
-        for (auto& pair : g_pending_requests) {
-            pair.second->data.clear();
-            pair.second->done = true;
-            pair.second->cv.notify_all();
-        }
-        g_pending_requests.clear();
-    }
-    LOGI("✅ [ROAMING] Tái sinh Socket & Ngắt Mạch Nhanh hoàn tất!");
+    std::lock_guard<std::mutex> lock(g_kcp_mutex); if (g_socket_fd >= 0) { close(g_socket_fd); g_socket_fd = -1; }
+    g_socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_socket_fd >= 0) { int s = 16777216; setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVBUF, &s, sizeof(s)); }
+    std::lock_guard<std::mutex> plock(g_promise_mutex); for (auto& p : g_pending_requests) { p.second->data.clear(); p.second->done = true; p.second->success = false; p.second->cv.notify_all(); }
+    g_pending_requests.clear();
 }
