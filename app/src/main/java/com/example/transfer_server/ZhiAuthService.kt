@@ -10,14 +10,14 @@ import android.net.Network
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import android.util.Log
+import com.example.app.network.RealtimeLogger
 
 class ZhiAuthService : Service() {
     private val TAG = "ZHI_SERVICE"
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var networkCallback: ConnectivityManager.NetworkCallback
-    private var isInitialCallback = true // 🔥 Cờ chặn kích nổ ảo lần đầu
+    private var isInitialCallback = true
 
     override fun onCreate() {
         super.onCreate()
@@ -44,32 +44,42 @@ class ZhiAuthService : Service() {
                     isInitialCallback = false
                     return
                 }
-                Log.d(TAG, "Phát hiện có sóng mạng hoặc đổi Wi-Fi! Đang Re-Auth UFW...")
+                RealtimeLogger.w(TAG, "Phát hiện có sóng mạng hoặc đổi Wi-Fi! Đang Re-Auth UFW...")
 
                 Thread {
                     // 🔥 CHỜ 2 GIÂY ĐỂ OS ANDROID CẬP NHẬT XONG BẢNG ĐỊNH TUYẾN ARP
                     Thread.sleep(2000)
 
-                    // Gọi hàm Ping thông minh vừa sửa
                     NetworkConfig.SERVER_IP = NetworkConfig.discoverBestRouteSync()
+
+                    val prefs = getSharedPreferences("HuangQuicPrefs", Context.MODE_PRIVATE)
+                    val token = prefs.getString("session_token", "") ?: ""
+
+                    if (token.isEmpty()) {
+                        RealtimeLogger.e(TAG, "❌ Không tìm thấy Session Token, hãy đăng nhập lại!")
+                        return@Thread
+                    }
 
                     val realLan = ZhiAuthNative.getDeviceIps().split("|").getOrNull(0) ?: "NONE"
                     val realTs = ZhiAuthNative.getDeviceIps().split("|").getOrNull(1) ?: "NONE"
-                    val authPayload = "AUTH_REQ|USER:${NetworkConfig.QUIC_USER}|PASS:${NetworkConfig.QUIC_PASS}|LAN:$realLan|TS:$realTs|HWID:${NetworkConfig.HW_ID}"
+                    
+                    // 🔥 BẮN LÊN GÓI ROAM_REQ VỚI TOKEN BẢO MẬT, KHÔNG BẮN PASSWORD NỮA
+                    val authPayload = "ROAM_REQ|TOKEN:$token|LAN:$realLan|TS:$realTs|HWID:${NetworkConfig.HW_ID}"
 
-                    // Reset cỗ máy QUIC và gõ cửa lại
                     ZhiAuthNative.shutdownQuic()
                     ZhiAuthNative.initMsQuic(NetworkConfig.SERVER_IP, NetworkConfig.AUTH_PORT.toInt(), NetworkConfig.QUIC_PORT.toInt())
 
                     val result = ZhiAuthNative.authMsQuic(authPayload)
                     if (result.startsWith("AUTH_SUCCESS")) {
-                        Log.d(TAG, "Đã cập nhật IP mới vào Tường lửa Server. Đang nối lại Socket KCP...")
+                        RealtimeLogger.i(TAG, "✅ [ROAMING] Đã cập nhật IP mới vào Tường lửa Server. Đang nối lại Socket KCP...")
                         ZhiAuthNative.reconnectSocket()
+                    } else {
+                        RealtimeLogger.e(TAG, "❌ [ROAMING] Server từ chối Token hoặc chệch mã HWID!")
                     }
                 }.start()
             }
             override fun onLost(network: Network) {
-                Log.d(TAG, "Mất sóng mạng! Chờ C++ Core xử lý...")
+                RealtimeLogger.e(TAG, "Mất sóng mạng! Chờ C++ Core xử lý...")
             }
         }
         connectivityManager.registerDefaultNetworkCallback(networkCallback)

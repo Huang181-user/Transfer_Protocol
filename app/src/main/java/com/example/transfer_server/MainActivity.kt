@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.example.transfer_server.ui.theme.Transfer_serverTheme
 import com.example.app.network.RealtimeLogger
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,21 +76,34 @@ fun QuicSuperScreen() {
                         RealtimeLogger.w("AUTH", "Đảo tuyến sang mạng riêng ảo Tailscale: $bestIp")
                     }
 
-                    // Dùng if-else bọc lại thay vì xài return@launch để né lỗi Kotlin
                     if (NetworkConfig.SERVER_IP.isEmpty() || NetworkConfig.SERVER_IP == "NONE") {
                         RealtimeLogger.e("AUTH", "❌ Không có IP Server nào được cấu hình!")
                     } else {
                         RealtimeLogger.i("AUTH", "Đang gõ cửa UFW Server bằng MsQUIC C++...")
+
                         val result: String = withContext(Dispatchers.IO) {
                             val deviceIps = ZhiAuthNative.getDeviceIps().split("|")
                             val realLan = deviceIps.getOrNull(0) ?: "NONE"
                             val realTs = deviceIps.getOrNull(1) ?: "NONE"
                             RealtimeLogger.d("AUTH", "IP thật của điện thoại -> LAN: $realLan | TS: $realTs")
+                            
+                            // 🔥 TẠO & LƯU TOKEN VĨNH VIỄN THEO BẢN THIẾT KẾ
+                            var token = prefs.getString("session_token", "") ?: ""
+                            if (token.isEmpty()) {
+                                token = UUID.randomUUID().toString().replace("-", "")
+                                prefs.edit().putString("session_token", token).apply()
+                            }
 
                             ZhiAuthNative.shutdownQuic()
-                            ZhiAuthNative.initMsQuic(NetworkConfig.SERVER_IP, NetworkConfig.AUTH_PORT.toInt(), NetworkConfig.QUIC_PORT.toInt())
 
-                            val authPayload = "AUTH_REQ|USER:${NetworkConfig.QUIC_USER}|PASS:${NetworkConfig.QUIC_PASS}|LAN:$realLan|TS:$realTs|HWID:${NetworkConfig.HW_ID}"
+                            val isQuicReady = ZhiAuthNative.initMsQuic(NetworkConfig.SERVER_IP, NetworkConfig.AUTH_PORT.toInt(), NetworkConfig.QUIC_PORT.toInt())
+                            if (!isQuicReady) {
+                                RealtimeLogger.e("AUTH", "❌ Lỗi chí mạng: Khởi tạo MsQUIC thất bại (Thiếu libmsquic.so hoặc mạng chưa sẵn sàng)!")
+                                return@withContext "AUTH_FAILED_INIT"
+                            }
+
+                            // Đính kèm Token vào chuỗi Auth để ghim vào DB Server
+                            val authPayload = "AUTH_REQ|USER:${NetworkConfig.QUIC_USER}|PASS:${NetworkConfig.QUIC_PASS}|LAN:$realLan|TS:$realTs|HWID:${NetworkConfig.HW_ID}|TOKEN:$token"
                             ZhiAuthNative.authMsQuic(authPayload)
                         }
 
@@ -97,34 +111,41 @@ fun QuicSuperScreen() {
                             val parts = result.split("|")
                             ZhiAuthNative.remoteRoot = parts[1]
 
-                            var bestMtu = withContext(Dispatchers.IO) { ZhiAuthNative.discoverMtu(NetworkConfig.SERVER_IP) }
-
-                            if (NetworkConfig.SERVER_IP.startsWith("100.")) {
-                                bestMtu = 1200
-                                RealtimeLogger.i("AUTH", "Phát hiện đi qua Tailscale, ép MTU = 1200 chống rớt gói!")
-                            }
+                            // 🔥 MỞ KHÓA THUẬT TOÁN RADAR MTU
+                            RealtimeLogger.i("RADAR", "Kích hoạt dò quét MTU tới $bestIp...")
+                            val bestMtu = withContext(Dispatchers.IO) { ZhiAuthNative.discoverMtu(NetworkConfig.SERVER_IP) }
                             NetworkConfig.QUIC_MTU = bestMtu
 
                             ZhiAuthNative.initKcp(NetworkConfig.SERVER_IP, parts[3].toInt(), NetworkConfig.MASTER_SYM_KEY, bestMtu, parts[4].toInt(), parts[5].toInt(), parts[6].toInt(), parts[7].toInt(), parts[8].toInt(), parts[9].toInt())
 
                             context.startService(Intent(context, ZhiAuthService::class.java))
-                            RealtimeLogger.i("AUTH", "✅ ĐĂNG NHẬP THÀNH CÔNG! Host: ${NetworkConfig.SERVER_IP} | MTU: $bestMtu")
+                            RealtimeLogger.i("AUTH", "✅ ĐĂNG NHẬP THÀNH CÔNG! Host: ${NetworkConfig.SERVER_IP} | MTU chốt: $bestMtu Bytes")
                         } else {
                             RealtimeLogger.e("AUTH", "❌ Lỗi đăng nhập: $result")
                         }
                     }
                 }
             }) { Text("KẾT NỐI") }
+
             Button(onClick = {
-                context.getSharedPreferences("HuangQuicPrefs", Context.MODE_PRIVATE).edit().clear().apply()
+                val prefs = context.getSharedPreferences("HuangQuicPrefs", Context.MODE_PRIVATE)
+                val token = prefs.getString("session_token", "") ?: ""
+                prefs.edit().clear().apply() // Xóa hết User, Pass, Token
                 NetworkConfig.QUIC_USER = ""; NetworkConfig.QUIC_PASS = ""
+                
                 scope.launch {
                     withContext(Dispatchers.IO) {
+                        // 🔥 BÁO CHO SERVER XÓA TOKEN VÀ ĐÓNG UFW TRƯỚC KHI TẮT APP
+                        if (token.isNotEmpty() && NetworkConfig.SERVER_IP.isNotEmpty()) {
+                            RealtimeLogger.i("AUTH", "Đang gửi lệnh LOGOUT_REQ để Server đóng tường lửa...")
+                            ZhiAuthNative.initMsQuic(NetworkConfig.SERVER_IP, NetworkConfig.AUTH_PORT.toInt(), NetworkConfig.QUIC_PORT.toInt())
+                            ZhiAuthNative.authMsQuic("LOGOUT_REQ|TOKEN:$token")
+                        }
                         ZhiAuthNative.shutdownQuic()
                         ZhiAuthNative.shutdownKcp()
                     }
                     context.stopService(Intent(context, ZhiAuthService::class.java))
-                    RealtimeLogger.i("AUTH", "👋 Đã đăng xuất! Tiến trình ngầm đã bị triệt tiêu.")
+                    RealtimeLogger.i("AUTH", "👋 Đã đăng xuất! Server đã đóng cổng. Tiến trình ngầm đã bị triệt tiêu.")
                 }
             }, colors = ButtonDefaults.buttonColors(containerColor = Color.Red)) { Text("ĐĂNG XUẤT") }
         }
