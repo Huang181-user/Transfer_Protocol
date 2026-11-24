@@ -2,6 +2,7 @@ ZhiConfig.json
 build/
 Payload/
 *.ipa
+*.plist
 *.xcuserdata
 xcuserdata/
 .DS_Store
