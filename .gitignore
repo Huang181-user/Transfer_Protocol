@@ -2,7 +2,10 @@ ZhiConfig.json
 build/
 Payload/
 *.ipa
-*.plist
+pairingFile.plist
+iPad_cua_me.plist
+iPhone_cua_me.plist
+zhiauth_blueprint.txt
 *.xcuserdata
 xcuserdata/
 .DS_Store
