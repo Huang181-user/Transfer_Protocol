@@ -14,7 +14,7 @@ int zhiauth_client_init(const char* server_ip, int port, const char* sym_key, in
     if (!CryptoBox::initialize()) return -1;
     if (g_vfs_client != nullptr) delete g_vfs_client;
     
-    g_vfs_client = new VfsClient(server_ip, port, sym_key, mtu, nodelay, interval, resend, nc, snd_wnd, rcv_wnd);
+    g_vfs_client = new VfsClient(server_ip, port, sym_key, mtu, nodelay, interval, resend, nc, snd_wnd, rcv_wnd, true);
     g_vfs_client->start();
     return 0;
 }
@@ -35,9 +35,9 @@ void zhiauth_client_shutdown() {
 }
 
 void* zhiauth_create_vfs_client(const char* ip, int port, const char* sym_key, int mtu,
-                                int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd) {
+                                int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd, bool app_crypto_enabled) {
     if (!CryptoBox::initialize()) return nullptr;
-    return new VfsClient(ip, port, sym_key, mtu, nodelay, interval, resend, nc, snd_wnd, rcv_wnd);
+    return new VfsClient(ip, port, sym_key, mtu, nodelay, interval, resend, nc, snd_wnd, rcv_wnd, app_crypto_enabled);
 }
 
 bool zhiauth_start_vfs_client(void* client) {

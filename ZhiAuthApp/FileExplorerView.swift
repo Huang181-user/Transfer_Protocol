@@ -19,6 +19,7 @@ struct FileExplorerView: View {
     
     @State private var showFileImporter = false
     @State private var showLogSheet = false
+    @State private var showSessionControlDialog = false
 
     var body: some View {
         NavigationStack {
@@ -45,6 +46,22 @@ struct FileExplorerView: View {
             }
             .sheet(isPresented: $showLogSheet) {
                 logConsoleSheetView
+            }
+            .confirmationDialog("Kết thúc phiên ZhiAuth?", isPresented: $showSessionControlDialog,
+                                titleVisibility: .visible) {
+                Button { state.executeLogout() } label: {
+                    Label("Đăng xuất", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                Button(role: .destructive) { state.executeExit() } label: {
+                    Label("Thoát phiên", systemImage: "power")
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: {
+                if state.activeOperations > 0 {
+                    Text("Có \(state.activeOperations) thao tác file đang chạy. Tiếp tục sẽ ngắt các thao tác này.")
+                } else {
+                    Text("Đăng xuất trở về màn hình đăng nhập. Thoát phiên gửi lệnh riêng và hiện màn hình kết thúc.")
+                }
             }
             .alert("Tạo thư mục mới", isPresented: $showNewFolderAlert) {
                 TextField("Tên thư mục", text: $newFolderName)
@@ -122,11 +139,12 @@ struct FileExplorerView: View {
                         .font(.system(size: 15))
                         .foregroundColor(.primary)
                 }
-                Button(action: { state.executeLogout() }) {
+                Button { showSessionControlDialog = true } label: {
                     Image(systemName: "power")
                         .font(.system(size: 15))
                         .foregroundColor(.red)
                 }
+                .disabled(state.isLoading)
             }
         }
         .padding(.horizontal, 14)

@@ -13,6 +13,7 @@ using asio::ip::udp;
 
 extern "C" void zhiauth_swift_on_response(uint32_t reqId, const uint8_t* payload, uint32_t len);
 extern "C" void zhiauth_swift_log(const char* msg);
+extern "C" void zhiauth_swift_on_session_control(uint8_t opcode);
 
 static void logToSwift(const std::string& msg) {
     zhiauth_swift_log(msg.c_str());
@@ -32,10 +33,17 @@ static std::string getRealtimeLog() {
 // 🔥 FIX SỐNG CÒN Ở ĐÂY: Trả lại ID chuẩn khớp 100% với Server
 static uint32_t IOS_CLIENT_ID = 0x11223344;
 
+static std::string formatOpcode(uint8_t opcode) {
+    std::ostringstream value;
+    value << std::hex << std::uppercase << std::setw(2) << std::setfill('0')
+          << static_cast<unsigned>(opcode);
+    return value.str();
+}
+
 VfsClient::VfsClient(const std::string& server_ip, uint16_t port, const std::string& sym_key, int mtu,
-                     int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd)
+                     int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd, bool app_crypto_enabled)
     : socket_(io_context_, udp::endpoint(udp::v4(), 0)), is_running_(false), 
-      recv_buffer_(65536), kcp_cb_(nullptr), sym_key_(sym_key), mtu_(mtu),
+      recv_buffer_(65536), kcp_cb_(nullptr), sym_key_(sym_key), app_crypto_enabled_(app_crypto_enabled), mtu_(mtu),
       nodelay_(nodelay), interval_(interval), resend_(resend), nc_(nc), snd_wnd_(snd_wnd), rcv_wnd_(rcv_wnd)
 {
     asio::ip::udp::resolver resolver(io_context_);
@@ -106,41 +114,49 @@ void VfsClient::receive_loop() {
                 std::lock_guard<std::mutex> lock(kcp_mutex_);
                 int kcp_res = ikcp_input(kcp_cb_, reinterpret_cast<const char*>(recv_buffer_.data()), static_cast<long>(bytes_recvd));
                 
-                if (kcp_res < 0) {
-                    size_t probe_size = (bytes_recvd >= 55) ? 55 : bytes_recvd;
-                    std::vector<uint8_t> raw_payload(recv_buffer_.begin(), recv_buffer_.begin() + probe_size);
+                auto dispatch_packet = [this](const std::vector<uint8_t>& wire_payload) {
                     std::vector<uint8_t> plaintext;
-                    
-                    if (CryptoBox::decrypt_payload(raw_payload, sym_key_, plaintext) && plaintext.size() >= sizeof(VfsPacketHeader)) {
-                        VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(plaintext.data());
-                        if (hdr->opcode == VfsOpcode::OP_DEATH_WARNING) {
-                            logToSwift("[" + getRealtimeLog() + "] 💥 Nhận Cảnh báo Tử thần (0xDE)! Tự văng App...");
-                            uint32_t death_req = 999999;
-                            zhiauth_swift_on_response(death_req, plaintext.data(), static_cast<uint32_t>(plaintext.size()));
-                        } else if (hdr->opcode == VfsOpcode::OP_PING && hdr->magic == 0x5A484941) {
-                            uint32_t req_id = static_cast<uint32_t>(hdr->session_id & 0xFFFFFFFF);
-                            zhiauth_swift_on_response(req_id, plaintext.data(), static_cast<uint32_t>(plaintext.size()));
-                        }
+                    bool decoded = false;
+                    if (app_crypto_enabled_) {
+                        decoded = CryptoBox::decrypt_payload(wire_payload, sym_key_, plaintext);
+                    } else {
+                        plaintext = wire_payload;
+                        decoded = true;
                     }
+                    if (!decoded || plaintext.size() < sizeof(VfsPacketHeader)) return;
+
+                    const auto* hdr = reinterpret_cast<const VfsPacketHeader*>(plaintext.data());
+                    if (hdr->magic != 0x5A484941) return;
+                    const uint32_t req_id = static_cast<uint32_t>(hdr->session_id & 0xFFFFFFFF);
+                    logToSwift("[" + getRealtimeLog() + "] [APP-CRYPTO][RX] mode=" +
+                               (app_crypto_enabled_ ? "ON" : "OFF") +
+                               " wire_bytes=" + std::to_string(wire_payload.size()) +
+                               " plain_bytes=" + std::to_string(plaintext.size()) +
+                               " opcode=0x" + formatOpcode(static_cast<uint8_t>(hdr->opcode)) +
+                               " req_id=" + std::to_string(req_id));
+                    if (hdr->opcode == VfsOpcode::OP_LOGOUT || hdr->opcode == VfsOpcode::OP_EXIT) {
+                        const uint8_t code = static_cast<uint8_t>(hdr->opcode);
+                        logToSwift("[" + getRealtimeLog() + "] [SESSION-CONTROL][RX] Server push 0x" +
+                                   (code == 0xDD ? std::string("DD LOGOUT") : std::string("DE EXIT")) +
+                                   " bytes=" + std::to_string(wire_payload.size()) +
+                                   " crypto=" + (app_crypto_enabled_ ? "ON" : "OFF"));
+                        zhiauth_swift_on_session_control(code);
+                        return;
+                    }
+                    zhiauth_swift_on_response(req_id, plaintext.data(), static_cast<uint32_t>(plaintext.size()));
+                };
+
+                if (kcp_res < 0) {
+                    // Direct UDP PING responses bypass KCP. Decode the complete datagram;
+                    // never truncate CryptoBox payloads before authentication.
+                    std::vector<uint8_t> raw_payload(recv_buffer_.begin(), recv_buffer_.begin() + bytes_recvd);
+                    dispatch_packet(raw_payload);
                 } else {
                     int len;
                     while ((len = ikcp_peeksize(kcp_cb_)) > 0) {
-                        std::vector<uint8_t> encrypted_payload(len);
-                        ikcp_recv(kcp_cb_, reinterpret_cast<char*>(encrypted_payload.data()), len);
-                        std::vector<uint8_t> plaintext;
-                        if (CryptoBox::decrypt_payload(encrypted_payload, sym_key_, plaintext) && plaintext.size() >= sizeof(VfsPacketHeader)) {
-                            VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(plaintext.data());
-                            
-                            if (hdr->opcode == VfsOpcode::OP_DEATH_WARNING) {
-                                logToSwift("[" + getRealtimeLog() + "] 💥 Nhận Cảnh báo Tử thần (0xDE)! Tự văng App...");
-                                uint32_t death_req = 999999;
-                                zhiauth_swift_on_response(death_req, plaintext.data(), static_cast<uint32_t>(plaintext.size()));
-                                continue;
-                            }
-
-                            uint32_t req_id = static_cast<uint32_t>(hdr->session_id & 0xFFFFFFFF);
-                            zhiauth_swift_on_response(req_id, plaintext.data(), static_cast<uint32_t>(plaintext.size()));
-                        }
+                        std::vector<uint8_t> wire_payload(static_cast<size_t>(len));
+                        if (ikcp_recv(kcp_cb_, reinterpret_cast<char*>(wire_payload.data()), len) < 0) break;
+                        dispatch_packet(wire_payload);
                     }
                 }
             }
@@ -168,13 +184,25 @@ void VfsClient::send_rpc_async(const std::vector<uint8_t>& request_payload) {
     hdr->session_id = ((uint64_t)IOS_CLIENT_ID << 32) | req_id;
     
     bool is_ping = (hdr->opcode == VfsOpcode::OP_PING);
+    const uint8_t opcode = static_cast<uint8_t>(hdr->opcode);
 
     std::vector<uint8_t> encrypted_payload;
-    if (!CryptoBox::encrypt_payload(fixed_payload, sym_key_, encrypted_payload)) {
-        logToSwift("[" + getRealtimeLog() + "] ❌ [TX-ERR] Ép giáp Libsodium thất bại!");
-        return;
+    if (app_crypto_enabled_) {
+        if (!CryptoBox::encrypt_payload(fixed_payload, sym_key_, encrypted_payload)) {
+            logToSwift("[" + getRealtimeLog() + "] ❌ [TX-ERR] CryptoBox encrypt failed; bytes=" + std::to_string(fixed_payload.size()));
+            return;
+        }
+    } else {
+        encrypted_payload = fixed_payload;
     }
     
+    logToSwift("[" + getRealtimeLog() + "] [APP-CRYPTO][TX] mode=" +
+               (app_crypto_enabled_ ? "ON" : "OFF") +
+               " wire_bytes=" + std::to_string(encrypted_payload.size()) +
+               " plain_bytes=" + std::to_string(fixed_payload.size()) +
+               " opcode=0x" + formatOpcode(opcode) +
+               " req_id=" + std::to_string(req_id) + (is_ping ? " transport=raw-udp" : " transport=KCP"));
+
     if (is_ping) {
         std::error_code ec;
         socket_.send(asio::buffer(encrypted_payload.data(), encrypted_payload.size()), 0, ec);

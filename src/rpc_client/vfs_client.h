@@ -20,7 +20,7 @@ struct RpcContext {
 class VfsClient {
 public:
     VfsClient(const std::string& server_ip, uint16_t port, const std::string& sym_key, int mtu,
-              int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd);
+              int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd, bool app_crypto_enabled);
     ~VfsClient();
     bool start();
     void stop();
@@ -41,6 +41,7 @@ private:
     ikcpcb* kcp_cb_;
     std::mutex kcp_mutex_;
     std::string sym_key_;
+    bool app_crypto_enabled_;
     int mtu_; 
     int nodelay_, interval_, resend_, nc_, snd_wnd_, rcv_wnd_;
 

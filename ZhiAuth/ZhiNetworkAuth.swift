@@ -13,25 +13,52 @@ public struct KcpTuningParams {
 }
 
 public struct AuthResponse {
-    public var isSuccess: Bool = false
-    public var sharedPath: String = ""
-    public var quicPort: Int = 4433
-    public var kcpPort: Int = 6666
-    public var symKey: String = ""
-    public var sessionToken: String = ""
-    public var tuning: KcpTuningParams = KcpTuningParams()
+    public var isSuccess = false
+    public var sharedPath = ""
+    public var quicPort = 4433
+    public var kcpPort = 6666
+    public var symKey = ""
+    public var sessionToken = ""
+    public var tuning = KcpTuningParams()
+    public var appCryptoEnabled = true
+    public var timeoutSeconds = 120
     public init() {}
 }
 
-final class AuthState: @unchecked Sendable {
+enum ZhiAuthFailure: LocalizedError {
+    case serverRejected(String)
+    case transport(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .serverRejected(let reason): return "Server từ chối xác thực: \(reason)"
+        case .transport(let reason): return reason
+        }
+    }
+}
+
+private final class AuthByteState: @unchecked Sendable {
     private let lock = NSLock()
-    private var _isResponded = false
-    
-    func claimResponse() -> Bool {
+    private var completed = false
+    private var bytes = Data()
+
+    func append(_ data: Data) {
+        lock.lock()
+        bytes.append(data)
+        lock.unlock()
+    }
+
+    func response() -> Data {
         lock.lock()
         defer { lock.unlock() }
-        if _isResponded { return false }
-        _isResponded = true
+        return bytes
+    }
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if completed { return false }
+        completed = true
         return true
     }
 }
@@ -42,121 +69,153 @@ public class ZhiNetworkAuth {
         formatter.dateFormat = "HH:mm:ss.SSS"
         let ts = formatter.string(from: Date())
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: NSNotification.Name("ZhiAuthLog"), object: "AUTH | [\(ts)] \(msg)")
+            NotificationCenter.default.post(
+                name: NSNotification.Name("ZhiAuthLog"),
+                object: "AUTH | [\(ts)] \(msg)"
+            )
         }
     }
 
-    public static func executePortKnockingAuth(ip: String, authPort: UInt16, authCmd: String) async throws -> AuthResponse {
-        return try await withCheckedThrowingContinuation { continuation in
-            let host = NWEndpoint.Host(ip)
+    private static func exchange(ip: String, authPort: UInt16, request: Data,
+                                 timeoutSeconds: Int) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
             guard let port = NWEndpoint.Port(rawValue: authPort) else {
-                continuation.resume(throwing: NSError(domain: "ZhiAuth.Network", code: -400, userInfo: [NSLocalizedDescriptionKey: "Cổng mạng không hợp lệ"]))
+                continuation.resume(throwing: ZhiAuthFailure.transport("Cổng QUIC không hợp lệ"))
                 return
             }
-            
+
             let options = NWProtocolQUIC.Options(alpn: ["zhiauth-rpc"])
-            let secOptions = options.securityProtocolOptions
-            sec_protocol_options_set_verify_block(secOptions, { _, _, sec_protocol_verify_complete in
-                sec_protocol_verify_complete(true)
-            }, .main)
-            
-            let parameters = NWParameters(quic: options)
-            let connection = NWConnection(host: host, port: port, using: parameters)
-            let serialQueue = DispatchQueue(label: "com.zhiauth.quic_auth.\(ip)")
-            
-            let state = AuthState()
-            
-            serialQueue.asyncAfter(deadline: .now() + 5.0) {
-                if state.claimResponse() {
-                    connection.cancel()
-                    logRealtime("⏱️ [TIMEOUT] Quá hạn 5s khi gõ cửa \(ip):\(authPort)")
-                    let err = NSError(domain: "ZhiAuth.Network", code: -408, userInfo: [NSLocalizedDescriptionKey: "Timeout 5s: Không kết nối được tới \(ip)"])
-                    continuation.resume(throwing: err)
+            sec_protocol_options_set_verify_block(
+                options.securityProtocolOptions,
+                { _, _, complete in complete(true) },
+                .main
+            )
+            let connection = NWConnection(host: NWEndpoint.Host(ip), port: port,
+                                           using: NWParameters(quic: options))
+            let queue = DispatchQueue(label: "com.zhiauth.auth.\(ip).\(UUID().uuidString)")
+            let state = AuthByteState()
+
+            func failOnce(_ error: Error) {
+                guard state.claim() else { return }
+                connection.cancel()
+                continuation.resume(throwing: error)
+            }
+
+            func finishOnce() {
+                guard state.claim() else { return }
+                connection.cancel()
+                continuation.resume(returning: state.response())
+            }
+
+            func receiveNext() {
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
+                    data, _, isComplete, error in
+                    if let data, !data.isEmpty { state.append(data) }
+                    if let error {
+                        failOnce(error)
+                    } else if isComplete {
+                        finishOnce()
+                    } else {
+                        receiveNext()
+                    }
                 }
             }
-            
+
+            queue.asyncAfter(deadline: .now() + .seconds(max(1, timeoutSeconds))) {
+                failOnce(NSError(domain: "ZhiAuth.Network", code: -408,
+                                 userInfo: [NSLocalizedDescriptionKey: "QUIC timeout \(timeoutSeconds)s: \(ip)"]))
+            }
+
             connection.stateUpdateHandler = { connState in
                 switch connState {
                 case .ready:
-                    guard let cmdData = authCmd.data(using: .utf8) else { return }
-                    logRealtime("📤 [TX-AUTH] Đã nối QUIC tới \(ip):\(authPort), đang bắn gói AUTH (\(cmdData.count)B) kèm cờ FIN...")
-                    
-                    // 🔥 FIX: Bổ sung contentContext: .finalMessage và isComplete: true để Server C++ bắt được QUIC_RECEIVE_FLAG_FIN
-                    connection.send(content: cmdData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { sendError in
-                        if let sendError = sendError {
-                            connection.cancel()
-                            logRealtime("❌ [TX-ERR] Lỗi gửi AUTH tới \(ip): \(sendError.localizedDescription)")
-                            if state.claimResponse() { continuation.resume(throwing: sendError) }
-                            return
-                        }
-                        
-                        logRealtime("📥 [RX-WAIT] Đã bắn gói tin thành công, chờ MsQUIC Server phản hồi...")
-                        connection.receive(minimumIncompleteLength: 1, maximumLength: 2048) { data, _, _, recvError in
-                            connection.cancel()
-                            guard state.claimResponse() else { return }
-                            
-                            if let recvError = recvError {
-                                logRealtime("❌ [RX-ERR] Lỗi nhận phản hồi từ \(ip): \(recvError.localizedDescription)")
-                                continuation.resume(throwing: recvError)
-                                return
-                            }
-                            
-                            if let data = data, let respStr = String(data: data, encoding: .utf8) {
-                                logRealtime("📥 [RX-AUTH] Phản hồi từ \(ip): \(respStr)")
-                                if respStr.hasPrefix("AUTH_SUCCESS") {
-                                    var resp = AuthResponse()
-                                    resp.isSuccess = true
-                                    resp.symKey = AppConfig.shared.kcpSymmetricKey
-                                    let parts = respStr.split(separator: "|")
-                                    if parts.count >= 4 {
-                                        resp.sharedPath = String(parts[1])
-                                        resp.quicPort = Int(parts[2]) ?? 4433
-                                        resp.kcpPort = Int(parts[3]) ?? 6666
-                                    }
-                                    if parts.count >= 10 {
-                                        resp.tuning.noDelay = Int32(parts[4]) ?? 1
-                                        resp.tuning.interval = Int32(parts[5]) ?? 10
-                                        resp.tuning.resend = Int32(parts[6]) ?? 2
-                                        resp.tuning.nc = Int32(parts[7]) ?? 0
-                                        resp.tuning.sndWnd = Int32(parts[8]) ?? 512
-                                        resp.tuning.rcvWnd = Int32(parts[9]) ?? 512
-                                        resp.tuning.isDynamic = true
-                                    }
-                                    // Parse Session Token
-                                    let authParts = authCmd.split(separator: "|")
-                                    for part in authParts {
-                                        if part.hasPrefix("TOKEN:") {
-                                            resp.sessionToken = String(part.dropFirst("TOKEN:".count))
-                                        }
-                                    }
-                                    logRealtime("✅ [AUTH-SUCCESS] Parse dữ liệu thành công, trả về AppState.")
-                                    continuation.resume(returning: resp)
-                                } else {
-                                    continuation.resume(throwing: NSError(domain: "ZhiAuth.Network", code: -401, userInfo: [NSLocalizedDescriptionKey: "Server từ chối xác thực: \(respStr)"]))
-                                }
-                            } else {
-                                logRealtime("❌ [RX-EMPTY] Gói phản hồi rỗng từ \(ip)")
-                                continuation.resume(throwing: NSError(domain: "ZhiAuth.Network", code: -401, userInfo: [NSLocalizedDescriptionKey: "Server đóng kết nối không phản hồi"]))
-                            }
-                        }
+                    connection.send(content: request, contentContext: .finalMessage,
+                                    isComplete: true, completion: .contentProcessed { error in
+                        if let error { failOnce(error) }
+                        else { receiveNext() }
                     })
-                case .failed(let err):
-                    logRealtime("❌ [CONN-FAIL] Kết nối QUIC tới \(ip) thất bại: \(err.localizedDescription)")
-                    if state.claimResponse() { continuation.resume(throwing: err) }
+                case .failed(let error):
+                    failOnce(error)
+                case .waiting(let error):
+                    logRealtime("[WAITING] \(ip): \(error.localizedDescription); retaining connection until timeout.")
                 case .cancelled:
-                    if state.claimResponse() {
-                        continuation.resume(throwing: NSError(domain: "ZhiAuth.Network", code: -402, userInfo: [NSLocalizedDescriptionKey: "Đã huỷ kết nối"]))
-                    }
-                case .waiting(let err):
-                    logRealtime("⚠️ [CONN-WAIT] Đường truyền tới \(ip) đang nghẽn: \(err.localizedDescription)")
-                    connection.cancel()
-                    if state.claimResponse() {
-                        continuation.resume(throwing: err)
-                    }
-                default: break
+                    failOnce(NSError(domain: "ZhiAuth.Network", code: -402,
+                                     userInfo: [NSLocalizedDescriptionKey: "QUIC connection cancelled"]))
+                default:
+                    break
                 }
             }
-            connection.start(queue: serialQueue)
+            connection.start(queue: queue)
         }
+    }
+
+    public static func executePortKnockingAuth(ip: String, authPort: UInt16,
+                                               authCmd: String,
+                                               timeoutSeconds: Int = 5) async throws -> AuthResponse {
+        guard let request = authCmd.data(using: .utf8) else {
+            throw ZhiAuthFailure.transport("Không mã hóa được yêu cầu xác thực")
+        }
+        let raw = try await exchange(ip: ip, authPort: authPort, request: request,
+                                     timeoutSeconds: timeoutSeconds)
+        guard let response = String(data: raw, encoding: .utf8) else {
+            throw ZhiAuthFailure.transport("Phản hồi AUTH không phải UTF-8")
+        }
+        logRealtime("[RX-AUTH] \(ip) → \(response)")
+        if response == "AUTH_FAILED" {
+            throw ZhiAuthFailure.serverRejected(response)
+        }
+        guard response.hasPrefix("AUTH_SUCCESS|") else {
+            throw ZhiAuthFailure.transport("Phản hồi AUTH không hợp lệ: \(response)")
+        }
+
+        let fields = response.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count >= 10 else {
+            throw ZhiAuthFailure.transport("AUTH_SUCCESS thiếu trường")
+        }
+        var result = AuthResponse()
+        result.isSuccess = true
+        result.symKey = AppConfig.shared.kcpSymmetricKey
+        result.sharedPath = fields[1]
+        result.quicPort = Int(fields[2]) ?? 4433
+        result.kcpPort = Int(fields[3]) ?? 6666
+        result.tuning.noDelay = Int32(fields[4]) ?? 1
+        result.tuning.interval = Int32(fields[5]) ?? 10
+        result.tuning.resend = Int32(fields[6]) ?? 2
+        result.tuning.nc = Int32(fields[7]) ?? 0
+        result.tuning.sndWnd = Int32(fields[8]) ?? 512
+        result.tuning.rcvWnd = Int32(fields[9]) ?? 512
+        result.tuning.isDynamic = true
+        result.appCryptoEnabled = fields.count <= 10 || fields[10] != "0"
+        result.timeoutSeconds = fields.count > 11
+            ? min(max(Int(fields[11]) ?? 120, 1), 86400)
+            : 120
+        result.sessionToken = authCmd
+            .components(separatedBy: "|")
+            .first(where: { $0.hasPrefix("TOKEN:") })?
+            .replacingOccurrences(of: "TOKEN:", with: "") ?? ""
+        return result
+    }
+
+    public static func ping(ip: String, authPort: UInt16, timeoutSeconds: Int = 3) async -> Bool {
+        guard let request = "AUTH_REQ|PING".data(using: .utf8),
+              let response = try? await exchange(ip: ip, authPort: authPort,
+                                                 request: request,
+                                                 timeoutSeconds: timeoutSeconds),
+              String(data: response, encoding: .utf8) == "PONG" else { return false }
+        return true
+    }
+
+    public static func sendSessionControl(ip: String, authPort: UInt16,
+                                          opcode: UInt8, token: String,
+                                          timeoutSeconds: Int = 3) async -> Bool {
+        guard opcode == 0xDD || opcode == 0xDE else { return false }
+        var request = Data([opcode])
+        request.append(Data("|TOKEN:\(token)".utf8))
+        guard let response = try? await exchange(ip: ip, authPort: authPort,
+                                                 request: request,
+                                                 timeoutSeconds: timeoutSeconds) else {
+            return false
+        }
+        return response == Data([opcode])
     }
 }

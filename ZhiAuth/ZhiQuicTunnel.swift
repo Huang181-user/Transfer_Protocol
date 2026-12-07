@@ -111,11 +111,12 @@ public class ZhiQuicTunnel: @unchecked Sendable {
             let queue = DispatchQueue(label: "com.zhiauth.quic.rpc.\(reqId)")
             let rpcState = QuicRpcState()
             
-            queue.asyncAfter(deadline: .now() + 8.0) {
+            let timeout: TimeInterval = (opcode == .OP_READ || opcode == .OP_WRITE) ? 30.0 : 8.0
+            queue.asyncAfter(deadline: .now() + timeout) {
                 if rpcState.tryComplete() {
                     conn.cancel()
-                    self.logRealtime("❌ [TIMEOUT-QUIC] Quá hạn 8s cho ReqID: \(reqId)")
-                    continuation.resume(throwing: NSError(domain: "ZhiAuth.QUIC", code: -408, userInfo: [NSLocalizedDescriptionKey: "QUIC Timeout 8s (ReqID: \(reqId))"]))
+                    self.logRealtime("❌ [TIMEOUT-QUIC] opcode=0x\(String(format: "%02X", opcode.rawValue)) req_id=\(reqId) timeout=\(Int(timeout))s path=\(path)")
+                    continuation.resume(throwing: NSError(domain: "ZhiAuth.QUIC", code: -408, userInfo: [NSLocalizedDescriptionKey: "QUIC timeout \(Int(timeout))s (ReqID: \(reqId))"]))
                 }
             }
             

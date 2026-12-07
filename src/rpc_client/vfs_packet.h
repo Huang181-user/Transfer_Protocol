@@ -16,7 +16,9 @@ enum class VfsOpcode : uint8_t {
     OP_RENAME   = 0x07,
     OP_TRUNCATE = 0x08, 
     OP_ERROR    = 0xFF,
-    OP_DEATH_WARNING = 0xDE  // 🔥 THÊM DÒNG NÀY VÀO LÀ XONG!
+    OP_LOGOUT   = 0xDD,
+    OP_EXIT     = 0xDE,
+    OP_DEATH_WARNING = OP_EXIT
 };
 
 struct VfsPacketHeader {
