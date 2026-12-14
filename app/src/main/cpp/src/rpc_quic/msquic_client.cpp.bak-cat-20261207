@@ -73,6 +73,11 @@ QUIC_STATUS QUIC_API MsQuicClient::AuthStreamCallback(HQUIC Stream, void* Contex
 }
 
 std::string MsQuicClient::auth_sync(const std::string& payload) {
+    // 🔥 KHIÊN CHỐNG VĂNG APP: Né lỗi Null Pointer Dereference
+    if (!MsQuic || !AuthConnection) {
+        ZHI_LOG_ERR("[MSQUIC] Cố tình gọi Auth khi Engine chưa khởi tạo hoặc bị sập!");
+        return "AUTH_FAILED_NULL_ENGINE";
+    }
     auto* ctx = new AuthClientContext(); auto fut = ctx->promise.get_future();
     HQUIC Stream = nullptr;
     MsQuic->StreamOpen(AuthConnection, QUIC_STREAM_OPEN_FLAG_NONE, AuthStreamCallback, ctx, &Stream);
@@ -81,7 +86,7 @@ std::string MsQuicClient::auth_sync(const std::string& payload) {
     MsQuic->StreamSend(Stream, ctx->qBuf, 1, QUIC_SEND_FLAG_FIN, ctx->qBuf);
     if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) return fut.get();
     MsQuic->StreamShutdown(Stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
-    return "AUTH_FAILED";
+    return "";
 }
 
 // 🔥 NHẢ KẾT QUẢ VÀO KHO CHUNG ĐỂ BÁO CÁO CHO JNI

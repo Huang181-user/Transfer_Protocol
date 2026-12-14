@@ -7,6 +7,8 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
+#include <cstring>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -32,8 +34,9 @@ static ikcpcb* g_kcp = nullptr;
 static std::string g_master_key;
 static struct sockaddr_in g_server_addr;
 
-static std::thread g_recv_thread, g_update_thread;
+static std::thread g_recv_thread, g_update_thread, g_ping_thread;
 std::atomic<bool> g_running{false};
+static std::atomic<bool> g_death_warning_received{false};
 static std::atomic<uint32_t> g_req_id{0};
 static uint32_t g_client_id = 0;
 static std::mutex g_kcp_mutex;
@@ -53,75 +56,146 @@ static int udp_output(const char *buf, int len, ikcpcb *kcp, void *user) {
     return 0;
 }
 
-static void kcp_update_loop() {
-    auto last_hb = std::chrono::steady_clock::now();
+
+static void process_server_cipher(const std::vector<uint8_t>& cipher) {
+    std::vector<uint8_t> plain;
+    if (!CryptoBox::decrypt_payload(cipher, g_master_key, plain) || plain.size() < 27) return;
+
+    uint32_t magic = 0;
+    memcpy(&magic, plain.data(), sizeof(magic));
+    if (magic != 0x5A484941) return;
+
+    const uint8_t opcode = plain[4];
+    if (opcode == 0xDE) {
+        g_death_warning_received.store(true);
+        LOGW("💀 [SESSION] Server gửi OP_DEATH_WARNING (0xDE); Android sẽ kết thúc phiên.");
+        return;
+    }
+
+    uint64_t sess_id = 0;
+    memcpy(&sess_id, plain.data() + 5, sizeof(sess_id));
+    if (sess_id == 0) return;
+    std::lock_guard<std::mutex> lock(g_promise_mutex);
+    auto it = g_pending_requests.find(sess_id);
+    if (it == g_pending_requests.end()) return;
+
+    if (opcode == 0xFF) {
+        LOGE("💀 [UDP-RECV] Server trả OP_ERROR cho SessionID %llu",
+             static_cast<unsigned long long>(sess_id));
+        it->second->success = false;
+    } else {
+        it->second->success = true;
+        it->second->data.assign(plain.begin() + 27, plain.end());
+    }
+    it->second->done = true;
+    it->second->cv.notify_all();
+}
+
+static void kcp_ping_loop() {
     while (g_running) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_hb).count() >= 10) {
-            last_hb = now;
+        for (int i = 0; i < 150 && g_running; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!g_running) break;
+
+        const uint64_t sid = (static_cast<uint64_t>(g_client_id) << 32) | (++g_req_id);
+        std::vector<uint8_t> pkt(27, 0);
+        const uint32_t magic = 0x5A484941;
+        memcpy(pkt.data(), &magic, sizeof(magic));
+        pkt[4] = 0x00; // OP_PING
+        memcpy(pkt.data() + 5, &sid, sizeof(sid));
+
+        std::vector<uint8_t> cipher;
+        if (!CryptoBox::encrypt_payload(pkt, g_master_key, cipher)) continue;
+
+        auto waiter = std::make_shared<RequestWait>();
+        {
+            std::lock_guard<std::mutex> lock(g_promise_mutex);
+            // Giống Linux: bỏ lượt ping nếu đang có RPC chờ phản hồi.
+            if (!g_pending_requests.empty()) continue;
+            g_pending_requests[sid] = waiter;
+        }
+
+        ssize_t sent = -1;
+        {
             std::lock_guard<std::mutex> lock(g_kcp_mutex);
-            if (g_kcp && g_running) {
-                std::vector<uint8_t> pkt(27, 0); uint32_t magic = 0x5A484941; memcpy(&pkt[0], &magic, 4); pkt[4] = 0x00;
-                std::vector<uint8_t> cipher;
-                if (CryptoBox::encrypt_payload(pkt, g_master_key, cipher)) {
-                    ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size());
-                    LOGI("💓 [KCP-PING] Đã bơm nhịp tim Ping giữ mạng!");
-                }
+            if (g_running && g_socket_fd >= 0) {
+                sent = sendto(g_socket_fd, cipher.data(), cipher.size(), 0,
+                              reinterpret_cast<struct sockaddr*>(&g_server_addr),
+                              sizeof(g_server_addr));
             }
         }
+
+        if (sent < 0 || static_cast<size_t>(sent) != cipher.size()) {
+            std::lock_guard<std::mutex> lock(g_promise_mutex);
+            g_pending_requests.erase(sid);
+            LOGW("⚠️ [UDP-PING] Không gửi được ping.");
+            continue;
+        }
+
+        std::unique_lock<std::mutex> lock(g_promise_mutex);
+        waiter->cv.wait_for(lock, std::chrono::seconds(5),
+                            [&] { return waiter->done || !g_running; });
+        const bool acked = g_running && waiter->done && waiter->success;
+        g_pending_requests.erase(sid);
+
+        if (acked) {
+            LOGI("✅ [UDP-PING] Nhận ACK cho SessionID %llu",
+                 static_cast<unsigned long long>(sid));
+        } else if (g_running) {
+            LOGW("⏰ [UDP-PING] Hết 5 giây mà chưa nhận ACK cho SessionID %llu",
+                 static_cast<unsigned long long>(sid));
+        }
+    }
+}
+
+static void kcp_update_loop() {
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::lock_guard<std::mutex> lock(g_kcp_mutex);
         if (g_kcp && g_running) {
-            uint32_t current_clock = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() & 0xFFFFFFFF;
+            uint32_t current_clock =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()
+                ).count() & 0xFFFFFFFF;
             ikcp_update(g_kcp, current_clock);
         }
     }
 }
 
 static void kcp_recv_loop() {
-    uint8_t buf[65535]; std::vector<uint8_t> kcp_payload(6 * 1024 * 1024);
+    uint8_t buf[65535];
     LOGI("🎧 [KCP-RECV] Bắt đầu luồng lắng nghe UDP trên Socket fd = %d...", g_socket_fd);
+
     while (g_running) {
         struct timeval tv{0, 100000}; setsockopt(g_socket_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in src; socklen_t len = sizeof(src);
         int n = recvfrom(g_socket_fd, buf, sizeof(buf), 0, (struct sockaddr*)&src, &len);
 
+        // Rổ đựng dữ liệu thô rút ra từ KCP
+        std::vector<std::vector<uint8_t>> ready_packets;
+
         if (n > 0) {
-            std::lock_guard<std::mutex> lock(g_kcp_mutex);
+            std::lock_guard<std::mutex> lock(g_kcp_mutex); // 🔒 Khóa KCP lại xử lý chớp nhoáng
             if (g_kcp && g_running) {
-                int ret = ikcp_input(g_kcp, (const char*)buf, n);
-                while (true) {
-                    int p_size = ikcp_peeksize(g_kcp);
-                    if (p_size < 0) break;
-                    if (p_size > kcp_payload.size()) kcp_payload.resize(p_size + 1024 * 1024);
-                    int r_len = ikcp_recv(g_kcp, (char*)kcp_payload.data(), kcp_payload.size());
-                    if (r_len < 0) break;
+                const int input_result = ikcp_input(g_kcp, (const char*)buf, n);
+                if (input_result < 0) {
+                    // Gói UDP ping/ACK thô không phải segment KCP.
+                    ready_packets.emplace_back(buf, buf + n);
+                } else {
+                    while (true) {
+                        int p_size = ikcp_peeksize(g_kcp);
+                        if (p_size < 0) break;
 
-                    std::vector<uint8_t> cipher(kcp_payload.data(), kcp_payload.data() + r_len), plain;
-                    if (CryptoBox::decrypt_payload(cipher, g_master_key, plain)) {
-                        if (plain.size() >= 27) {
-                            uint64_t sess_id = 0; memcpy(&sess_id, &plain[5], 8);
-                            uint8_t opcode = plain[4];
-                            if (sess_id == 0) continue;
-
-                            std::lock_guard<std::mutex> plock(g_promise_mutex);
-                            auto it = g_pending_requests.find(sess_id);
-                            if (it != g_pending_requests.end()) {
-                                if (opcode == 0xFF) {
-                                    LOGE("💀 [KCP-RECV] Server báo lỗi OP_ERROR (0xFF) cho SessionID %llu", sess_id);
-                                    it->second->success = false;
-                                } else {
-                                    it->second->success = true;
-                                    it->second->data = std::vector<uint8_t>(plain.begin() + 27, plain.end());
-                                }
-                                it->second->done = true;
-                                it->second->cv.notify_all();
-                            }
-                        }
+                        std::vector<uint8_t> kcp_payload(p_size);
+                        int r_len = ikcp_recv(g_kcp, (char*)kcp_payload.data(), p_size);
+                        if (r_len > 0) ready_packets.push_back(std::move(kcp_payload));
                     }
                 }
             }
-        }
+        } // 🔓 Ổ khóa g_kcp_mutex đã được MỞ TỰ ĐỘNG ở đây, nhường đường cho kcp_update_loop!
+
+        // 🔥 XỬ LÝ GIẢI MÃ VÀ NHẢ KẾT QUẢ Ở NGOÀI KHÓA
+        for (const auto& cipher : ready_packets) process_server_cipher(cipher);
     }
     LOGI("🛑 [KCP-RECV] Luồng lắng nghe UDP đã đóng hoàn toàn.");
 }
@@ -160,11 +234,16 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_example_transfer_1server_ZhiAuthNa
 
 extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_shutdownQuic(JNIEnv *env, jobject thiz) { MsQuicClient::shutdown(); }
 
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthNative_consumeDeathWarning(JNIEnv *env, jobject thiz) {
+    return g_death_warning_received.exchange(false) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNative_shutdownKcp(JNIEnv *env, jobject thiz);
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthNative_initKcp(JNIEnv *env, jobject thiz, jstring serverIp, jint port, jstring masterKey, jint mtu, jint nodelay, jint interval, jint resend, jint nc, jint sndWnd, jint rcvWnd) {
     LOGI("🚀 [KCP-INIT] YÊU CẦU NỔ MÁY C++ KCP ENGINE...");
     if (g_running) Java_com_example_transfer_1server_ZhiAuthNative_shutdownKcp(env, thiz);
+    g_death_warning_received.store(false);
     g_client_id = (uint32_t)(std::chrono::system_clock::now().time_since_epoch().count() & 0xFFFFFFFF) ?: 1;
 
     const char *ip = env->GetStringUTFChars(serverIp, 0);
@@ -177,10 +256,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthN
     memset(&g_server_addr, 0, sizeof(g_server_addr)); g_server_addr.sin_family = AF_INET; g_server_addr.sin_port = htons(port); inet_pton(AF_INET, ip, &g_server_addr.sin_addr);
     g_kcp = ikcp_create(0x11223344, nullptr); g_kcp->output = udp_output;
 
+    // 🔥 BƠM DOPING: Bật chế độ Streaming! KCP sẽ tự động gom các mảnh vụn
+    // lại cho vừa khít MTU (1200), tiết kiệm tối đa băng thông giáp lưng.
+    g_kcp->stream = 0;
+
     // 🔥 ĐÃ VÁ LỖI MTU Ở ĐÂY
     int safe_mtu = (mtu > 100) ? (mtu - 56) : 1350;
     ikcp_nodelay(g_kcp, nodelay, interval, resend, nc); ikcp_wndsize(g_kcp, sndWnd, rcvWnd); ikcp_setmtu(g_kcp, safe_mtu);
-    g_running = true; g_recv_thread = std::thread(kcp_recv_loop); g_update_thread = std::thread(kcp_update_loop);
+    g_running = true; g_recv_thread = std::thread(kcp_recv_loop); g_update_thread = std::thread(kcp_update_loop); g_ping_thread = std::thread(kcp_ping_loop);
     LOGI("🔥 [KCP-INIT] ĐÃ LÊN NÒNG! Đích: %s:%d | MTU: %d", ip, port, safe_mtu);
 
     env->ReleaseStringUTFChars(serverIp, ip);
@@ -188,7 +271,8 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_example_transfer_1server_ZhiAuthN
     return JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawKcp(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data) {
+// 🔥 Thêm jboolean is_async vào cuối
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawKcp(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data, jboolean is_async) {
     if (!g_running) return nullptr;
     const char *c_path = env->GetStringUTFChars(path, 0); jbyte* c_data = data ? env->GetByteArrayElements(data, 0) : nullptr;
     uint32_t data_len = data ? env->GetArrayLength(data) : (opcode == 0x03 ? reqLen : 0);
@@ -200,26 +284,61 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAut
     std::vector<uint8_t> cipher;
     if (!CryptoBox::encrypt_payload(pkt, g_master_key, cipher)) return nullptr;
 
+    // 🚀 NẾU BẬT CỜ ASYNC -> BẮN LÊN MẠNG XONG RÚT LUI NGAY (KHÔNG CHỜ)
+    if (is_async) {
+        std::lock_guard<std::mutex> lock(g_kcp_mutex);
+        if (opcode == 0x00) {
+            if (g_socket_fd >= 0)
+                sendto(g_socket_fd, cipher.data(), cipher.size(), 0,
+                       reinterpret_cast<struct sockaddr*>(&g_server_addr), sizeof(g_server_addr));
+        } else if (g_kcp) {
+            ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size());
+            ikcp_flush(g_kcp);
+        }
+        return env->NewByteArray(1);
+    }
+
+    // NẾU LÀ SYNC -> Giữ nguyên logic chờ 30 giây như nãy tui đưa
     auto waiter = std::make_shared<RequestWait>();
     { std::lock_guard<std::mutex> lock(g_promise_mutex); g_pending_requests[sid] = waiter; }
-    { std::lock_guard<std::mutex> lock(g_kcp_mutex); if (g_kcp) { ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size()); ikcp_flush(g_kcp); } }
+
+    bool sent = false;
+    {
+        std::lock_guard<std::mutex> lock(g_kcp_mutex);
+        if (opcode == 0x00 && g_socket_fd >= 0) {
+            const ssize_t n = sendto(g_socket_fd, cipher.data(), cipher.size(), 0,
+                                     reinterpret_cast<struct sockaddr*>(&g_server_addr),
+                                     sizeof(g_server_addr));
+            sent = n >= 0 && static_cast<size_t>(n) == cipher.size();
+        } else if (g_kcp) {
+            sent = ikcp_send(g_kcp, (const char*)cipher.data(), cipher.size()) >= 0;
+            if (sent) ikcp_flush(g_kcp);
+        }
+    }
+    if (!sent) {
+        std::lock_guard<std::mutex> lock(g_promise_mutex);
+        g_pending_requests.erase(sid);
+        return nullptr;
+    }
 
     std::unique_lock<std::mutex> wait_lock(g_promise_mutex);
-    if (waiter->cv.wait_for(wait_lock, std::chrono::seconds(5), [&]{ return waiter->done; })) {
+    const auto timeout = std::chrono::seconds(opcode == 0x00 ? 5 : 30);
+    if (waiter->cv.wait_for(wait_lock, timeout, [&]{ return waiter->done; })) {
         g_pending_requests.erase(sid);
         if (!waiter->success) return nullptr;
         jbyteArray ret = env->NewByteArray(waiter->data.size());
         if (!waiter->data.empty()) env->SetByteArrayRegion(ret, 0, waiter->data.size(), (jbyte*)waiter->data.data());
         return ret;
     } else {
-        LOGE("⏰ [KCP-SEND] TIMEOUT 5s! Không thấy Server trả lời SessionID %llu", sid);
+        LOGE("⏰ [KCP-SEND] Hết thời gian chờ phản hồi cho SessionID %llu", sid);
         g_pending_requests.erase(sid);
         return nullptr;
     }
 }
 
 // 🔥 HÀM ĐẶC TRỊ CHO QUIC VFS ĐỂ TRÁNH DEADLOCK (CŨNG DÙNG CHUNG KHO PROMISE CỦA KCP)
-extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawQuic(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data) {
+// 🔥 Tương tự, thêm jboolean is_async
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAuthNative_sendRawQuic(JNIEnv *env, jobject thiz, jbyte opcode, jstring path, jlong offset, jint reqLen, jbyteArray data, jboolean is_async) {
     if (!g_running) return nullptr;
     const char *c_path = env->GetStringUTFChars(path, 0);
     jbyte* c_data = data ? env->GetByteArrayElements(data, 0) : nullptr;
@@ -230,10 +349,15 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAut
     env->ReleaseStringUTFChars(path, c_path);
     if (data) env->ReleaseByteArrayElements(data, c_data, JNI_ABORT);
 
+    // 🚀 BẮN ASYNC CHO LUỒNG QUIC
+    if (is_async) {
+        MsQuicClient::send_vfs_async(pkt, sid);
+        return env->NewByteArray(1);
+    }
+
     auto waiter = std::make_shared<RequestWait>();
     { std::lock_guard<std::mutex> lock(g_promise_mutex); g_pending_requests[sid] = waiter; }
 
-    // Gửi bất đồng bộ (trả về true liền) để thả luồng cho QUIC rảnh tay hứng tín hiệu phản hồi
     if (!MsQuicClient::send_vfs_async(pkt, sid)) {
         LOGE("💀 [QUIC-SEND] MsQuic bắn gói tin thất bại!");
         g_pending_requests.erase(sid);
@@ -241,14 +365,14 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_example_transfer_1server_ZhiAut
     }
 
     std::unique_lock<std::mutex> wait_lock(g_promise_mutex);
-    if (waiter->cv.wait_for(wait_lock, std::chrono::seconds(5), [&]{ return waiter->done; })) {
+    if (waiter->cv.wait_for(wait_lock, std::chrono::seconds(30), [&]{ return waiter->done; })) {
         g_pending_requests.erase(sid);
         if (!waiter->success) return nullptr;
         jbyteArray ret = env->NewByteArray(waiter->data.size());
         if (!waiter->data.empty()) env->SetByteArrayRegion(ret, 0, waiter->data.size(), (jbyte*)waiter->data.data());
         return ret;
     } else {
-        LOGE("⏰ [QUIC-SEND] TIMEOUT 5s! Không thấy Server trả lời SessionID %llu", sid);
+        LOGE("⏰ [QUIC-SEND] TIMEOUT 30s! Không thấy Server trả lời SessionID %llu", sid);
         g_pending_requests.erase(sid);
         return nullptr;
     }
@@ -258,7 +382,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_transfer_1server_ZhiAuthNativ
     LOGI("🛑 [KCP-SHUTDOWN] Đang dập tắt Engine...");
     g_running = false;
     { std::lock_guard<std::mutex> lock(g_promise_mutex); for (auto& p : g_pending_requests) { p.second->done = true; p.second->cv.notify_all(); } }
-    if (g_recv_thread.joinable()) g_recv_thread.join(); if (g_update_thread.joinable()) g_update_thread.join();
+    if (g_recv_thread.joinable()) g_recv_thread.join(); if (g_update_thread.joinable()) g_update_thread.join(); if (g_ping_thread.joinable()) g_ping_thread.join();
     std::lock_guard<std::mutex> lock(g_kcp_mutex); if (g_kcp) { ikcp_release(g_kcp); g_kcp = nullptr; }
     if (g_socket_fd >= 0) { close(g_socket_fd); g_socket_fd = -1; }
 }

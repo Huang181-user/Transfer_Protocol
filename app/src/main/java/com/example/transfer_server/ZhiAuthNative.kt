@@ -18,7 +18,7 @@ object ZhiAuthNative {
         try {
             System.loadLibrary("zhiauth_jni")
             RealtimeLogger.i(TAG, "✅ Đã nạp NDK libzhiauth_jni.so!")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             RealtimeLogger.e(TAG, "❌ Lỗi nạp C++: ${e.message}")
         }
     }
@@ -27,26 +27,66 @@ object ZhiAuthNative {
     external fun getDeviceIps(): String
     
     external fun initMsQuic(ip: String, authPort: Int, dataPort: Int): Boolean
-    external fun authMsQuic(payload: String): String
+    external fun authMsQuic(payload: String, timeoutSeconds: Int): String
     external fun shutdownQuic()
+    external fun sendSessionControl(opcode: Int, token: String): Boolean
 
-    external fun initKcp(serverIp: String, port: Int, masterKey: String, mtu: Int, nodelay: Int, interval: Int, resend: Int, nc: Int, sndWnd: Int, rcvWnd: Int): Boolean
-    external fun sendRawKcp(opcode: Byte, path: String, offset: Long, reqLen: Int, data: ByteArray?): ByteArray?
+    external fun initKcp(serverIp: String, port: Int, masterKey: String, mtu: Int, nodelay: Int, interval: Int, resend: Int, nc: Int, sndWnd: Int, rcvWnd: Int, appCryptoEnabled: Boolean): Boolean
+    external fun sendRawKcp(opcode: Byte, path: String, offset: Long, reqLen: Int, data: ByteArray?, isAsync: Boolean): ByteArray?
+    external fun sendRawQuic(opcode: Byte, path: String, offset: Long, reqLen: Int, data: ByteArray?, isAsync: Boolean): ByteArray?
     external fun shutdownKcp()
+    external fun consumeSessionControl(): Int
+    external fun getKcpPingMisses(): Int
+    external fun getKcpPendingSendCount(): Int
     external fun reconnectSocket()
 
+    @Volatile private var kcpPrimary = true
+
+    fun resetKcpPrimary() { kcpPrimary = true }
+
+    private fun sendVfs(
+        isQuic: Boolean, opcode: Int, path: String, offset: Long, reqLen: Int,
+        data: ByteArray?, isAsync: Boolean
+    ): ByteArray? {
+        val fullPath = resolvePath(path)
+        if (isQuic || !kcpPrimary) {
+            return sendRawQuic(opcode.toByte(), fullPath, offset, reqLen, data, isAsync)
+        }
+        val primary = sendRawKcp(opcode.toByte(), fullPath, offset, reqLen, data, isAsync)
+        if (primary != null || isAsync) return primary
+
+        kcpPrimary = false
+        RealtimeLogger.w(TAG, "[VFS-ROUTE][KCP-DOWN] KCP không trả lời; giữ mount KCP nhưng chuyển các RPC sang MsQuic đến khi re-auth.")
+        return sendRawQuic(opcode.toByte(), fullPath, offset, reqLen, data, false)
+    }
+
     private fun resolvePath(p: String): String {
-        if (remoteRoot.isEmpty()) return p
-        var cleanP = p
-        if (!cleanP.startsWith("/")) cleanP = "/$cleanP"
-        if (cleanP == "/") return remoteRoot
-        if (cleanP.startsWith(remoteRoot)) return cleanP
-        return remoteRoot + if (cleanP == "/") "" else cleanP
+        val root = remoteRoot.trimEnd('/').ifBlank { "/" }
+        val input = p.trim()
+        val relative = when {
+            input.isEmpty() || input == "/" || input == root -> ""
+            root != "/" && input.startsWith("$root/") ->
+                input.removePrefix(root).trimStart('/')
+            else -> input.trimStart('/')
+        }
+        val parts = relative.split('/').filter { it.isNotEmpty() }
+
+        // Path không hợp lệ vẫn nằm trong share; server sẽ từ chối nếu file này không tồn tại.
+        if (parts.any { it == "." || it == ".." }) {
+            return if (root == "/") "/.__zhiauth_invalid_path__"
+                   else "$root/.__zhiauth_invalid_path__"
+        }
+        return when {
+            parts.isEmpty() -> root
+            root == "/" -> "/${parts.joinToString("/")}"
+            else -> "$root/${parts.joinToString("/")}"
+        }
     }
 
     fun vfsStat(isQuic: Boolean, path: String): String {
         // 🔥 Nếu NULL tức là Timeout hoặc bị Server từ chối (OP_ERROR)
-        val res = sendRawKcp(0x01, resolvePath(path), 0, 0, null) ?: return "{\"error\": \"Không tìm thấy file hoặc Timeout\"}"
+        val res = sendVfs(isQuic, 0x01, path, 0, 0, null, false)
+        if (res == null) return "{\"error\": \"Không tìm thấy file hoặc Timeout\"}"
         if (res.size < 37) return "{\"error\": \"Packet too short\"}"
         val buffer = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN)
         val size = buffer.long
@@ -62,7 +102,8 @@ object ZhiAuthNative {
     }
 
     fun vfsList(isQuic: Boolean, path: String): String {
-        val res = sendRawKcp(0x02, resolvePath(path), 0, 0, null) ?: return "[]"
+        val res = sendVfs(isQuic, 0x02, path, 0, 0, null, false)
+        if (res == null) return "[]"
         val arr = mutableListOf<String>()
         val vSlash = if (path.endsWith("/")) path else "$path/"
         val buffer = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN)
@@ -86,22 +127,49 @@ object ZhiAuthNative {
 
     // Các lệnh Create/Write/Delete/Mkdir trả về thành công có thể sẽ là mảng rỗng (0 bytes).
     // => Chỉ cần check != null là ĐÃ THÀNH CÔNG!
-    fun vfsMkdir(isQuic: Boolean, path: String) = sendRawKcp(0x05, resolvePath(path), 0, 0, null) != null
-    fun vfsDelete(isQuic: Boolean, path: String) = sendRawKcp(0x06, resolvePath(path), 0, 0, null) != null
-    fun vfsCreate(isQuic: Boolean, path: String) = sendRawKcp(0x04, resolvePath(path), 0, 0, ByteArray(0)) != null
-    fun vfsWrite(isQuic: Boolean, path: String, offset: Long, data: ByteArray) = sendRawKcp(0x04, resolvePath(path), offset, 0, data) != null
-    fun vfsRename(isQuic: Boolean, oldP: String, newP: String) = sendRawKcp(0x07, resolvePath(oldP), 0, 0, resolvePath(newP).toByteArray()) != null
+    fun vfsMkdir(isQuic: Boolean, path: String) =
+        sendVfs(isQuic, 0x05, path, 0, 0, null, false) != null
+
+    fun vfsDelete(isQuic: Boolean, path: String) =
+        sendVfs(isQuic, 0x06, path, 0, 0, null, false) != null
+
+    fun vfsCreate(isQuic: Boolean, path: String) =
+        sendVfs(isQuic, 0x04, path, 0, 0, ByteArray(0), false) != null
+
+    fun vfsTruncate(isQuic: Boolean, path: String, size: Long): Boolean {
+        val result = sendVfs(isQuic, 0x08, path, size, 0, null, false)
+        return result != null
+    }
+
+    fun vfsRename(isQuic: Boolean, oldP: String, newP: String) =
+        sendVfs(isQuic, 0x07, oldP, 0, 0, resolvePath(newP).toByteArray(), false) != null
+
+    // 🔥 3. RIÊNG ÔNG NỘI WRITE THÌ CẤP QUYỀN ĐỔI CHẾ ĐỘ
+    // (Mặc định là false để an toàn tuyệt đối cho file Word, nhưng thích thì bơm true vào để tải max speed)
+// TRONG ZhiAuthNative.kt
+    fun vfsWrite(isQuic: Boolean, path: String, offset: Long, data: ByteArray): Boolean {
+        // LUÔN LUÔN ÉP ĐỢI KẾT QUẢ ĐỒNG BỘ (isAsync = false) ĐỂ CHỐNG NGỘP
+        val res = sendVfs(isQuic, 0x04, path, offset, 0, data, false)
+        // Trả về mảng rỗng (size = 0) hoặc size > 0 đều được coi là Thành công.
+        // Chỉ khi null mới là thất bại.
+        return res != null
+    }
 
     fun vfsDownload(isQuic: Boolean, remoteP: String, localP: String): Boolean {
-        val statRes = sendRawKcp(0x01, resolvePath(remoteP), 0, 0, null) ?: return false
-        if (statRes.size < 8) return false
+        val statRes = sendVfs(isQuic, 0x01, remoteP, 0, 0, null, false)
+        if (statRes == null || statRes.size < 8) return false
         val size = ByteBuffer.wrap(statRes).order(ByteOrder.LITTLE_ENDIAN).long
         if (size == 0L) { File(localP).writeBytes(ByteArray(0)); return true }
         val raf = try { RandomAccessFile(localP, "rw").apply { setLength(size) } } catch (e: Exception) { return false }
-        val chunkSize = 320 * 1024L // 320KB Max Limit
+
+        // 🔥 CẤU HÌNH VẮT KIỆT eMMC 5.1: 1 CỤC 1 MEGABYTE!
+        val chunkSize = 1024 * 1024L // Nâng lên hẳn 1MB mỗi block!
         val isSuccess = AtomicBoolean(true)
         val downloadedBytes = AtomicLong(0L)
-        val executor = Executors.newFixedThreadPool(8)
+
+        // 🔥 HẠ XUỐNG 2 LUỒNG: Để ổ cứng khỏi bị "ngáo" khi phải nhảy (seek) quá nhiều
+        val executor = Executors.newFixedThreadPool(2)
+
         var offset = 0L
         while (offset < size) {
             val currentOffset = offset
@@ -110,8 +178,8 @@ object ZhiAuthNative {
                 if (!isSuccess.get()) return@submit
                 var retry = 0; var chunkSuccess = false
                 while (retry < 3 && !chunkSuccess) {
-                    val data = sendRawKcp(0x03, resolvePath(remoteP), currentOffset, reqLen, null)
-                    // 🔥 ĐÃ FIX: Chỉ cần data trả về không rỗng là múc, không ép phải đúng y boong reqLen
+                    val data = sendVfs(isQuic, 0x03, remoteP, currentOffset, reqLen, null, false)
+
                     if (data != null && data.isNotEmpty()) {
                         synchronized(raf) { raf.seek(currentOffset); raf.write(data) }
                         chunkSuccess = true
@@ -119,13 +187,18 @@ object ZhiAuthNative {
                         if ((totalNow * 100 / size).toInt() / 10 > ((totalNow - data.size) * 100 / size).toInt() / 10 || totalNow >= size) {
                             RealtimeLogger.i("DOWNLOAD", "⬇️ Tải: ${(totalNow * 100 / size)}% ($totalNow/$size)")
                         }
-                    } else { retry++; RealtimeLogger.e("DOWNLOAD", "⚠️ Lỗi block offset $currentOffset, retry$retry/3...") }
+                    } else {
+                        retry++
+                        RealtimeLogger.e("DOWNLOAD", "⚠️ Lỗi block offset $currentOffset, retry $retry/3...")
+                    }
                 }
                 if (!chunkSuccess) isSuccess.set(false)
             }
             offset += reqLen
+            // ❌ ĐÃ XÓA SẠCH THREAD.SLEEP! CHO CPU BUNG HẾT SỨC MẠNH!
         }
-        executor.shutdown(); try { executor.awaitTermination(1, TimeUnit.HOURS) } catch (e: Exception) { isSuccess.set(false) }
+        executor.shutdown()
+        try { executor.awaitTermination(1, TimeUnit.HOURS) } catch (e: Exception) { isSuccess.set(false) }
         try { raf.close() } catch (e: Exception) {}
         if (!isSuccess.get()) File(localP).delete()
         return isSuccess.get()

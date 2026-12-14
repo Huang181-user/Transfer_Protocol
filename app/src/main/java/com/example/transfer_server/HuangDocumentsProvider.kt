@@ -112,7 +112,7 @@ class HuangDocumentsProvider : DocumentsProvider() {
         try {
             val obj = JSONObject(json)
             if (obj.has("error")) {
-                Log.e(TAG, "[QUERY_DOC] QUIC BÁO LỖI TỪ LÕI GO: ${obj.getString("error")}")
+                Log.e(TAG, "[QUERY_DOC] VFS C++ trả lỗi: ${obj.getString("error")}")
                 return cursor
             }
             if (!obj.has("is_dir")) {

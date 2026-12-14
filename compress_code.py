@@ -1,118 +1,154 @@
-import os
-import subprocess
+#!/usr/bin/env python3
+"""Pack only Android app code and build/protocol configuration for review."""
+from pathlib import Path
+import json
+import re
 import time
 
-# --- CẤU HÌNH DÀNH RIÊNG CHO ANDROID PROJECT ---
 MAX_LINES_PER_FILE = 3000
-
-# 🔥 ĐÃ BỔ SUNG CHẶN ĐỨNG MSQUIC VÀ OPENSSL
-IGNORE_DIRS = {
-    'build', '.gradle', '.idea', '.git', '__pycache__', 
-    'captures', '.externalNativeBuild', '.cxx', 'libsodium', 
-    'libsodium-stable', 'msquic', 'openssl'
-}
-VALID_EXTENSIONS = {
-    '.kt', '.java', '.xml', '.gradle', '.kts', 
-    '.json', '.properties', '.pro', '.cpp', '.h', '.c'
-}
 PREFIX = "android_"
 
-def get_realtime_ts():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+# Android app/build files needed to review behavior and native transport wiring.
+FIXED_FILES = [
+    "settings.gradle.kts",
+    "build.gradle.kts",
+    "gradle.properties",
+    "gradle/libs.versions.toml",
+    "gradle/wrapper/gradle-wrapper.properties",
+    "app/build.gradle.kts",
+    "app/proguard-rules.pro",
+    "app/src/main/AndroidManifest.xml",
+    "app/src/main/res/xml/network_security_config.xml",
+#     "app/src/main/res/raw/ts_cert.crt",
+    "app/src/main/cpp/CMakeLists.txt",
+    "app/src/main/assets/config.json",
+]
+SOURCE_GLOBS = [
+    "app/src/main/java/**/*.kt",
+    "app/src/main/java/**/*.java",
+    "app/src/main/cpp/src/**/*.cpp",
+    "app/src/main/cpp/src/**/*.c",
+    "app/src/main/cpp/src/**/*.h",
+    "app/src/main/cpp/src/**/*.hpp",
+    "app/src/main/cpp/include/**/*.h",
+    "app/src/main/cpp/include/**/*.hpp",
+]
+SECRET_KEY = re.compile(r"password|passwd|secret|token|private|credential|cookie|key", re.I)
+OMIT_PARTS = {"build", ".gradle", ".git", ".idea", ".kotlin", "msquic", "libsodium"}
+OMIT_SUFFIXES = (".before_fix", ".bak", ".orig", ".old")
 
-def log_info(msg):
-    print(f"[{get_realtime_ts()}] [INFO] ℹ️ {msg}")
 
-def log_success(msg):
-    print(f"[{get_realtime_ts()}] [SUCCESS] 🎉 {msg}")
+def timestamp():
+    return time.strftime("%d_%m_%Y.%H_%M_%S")
 
-def log_debug(msg):
-    print(f"[{get_realtime_ts()}] [DEBUG] 🔍 {msg}")
 
-def run_tree_command():
-    log_debug("Đang quét cấu trúc thư mục Android Project...")
+def log(message):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}", flush=True)
+
+
+def should_omit(path: Path) -> bool:
+    parts = set(path.parts)
+    name = path.name
+    return (
+        bool(parts & OMIT_PARTS)
+        or any(part.startswith(".") for part in path.parts)
+        or name == Path(__file__).name
+        or name.endswith(OMIT_SUFFIXES)
+    )
+
+
+def collect_files(root: Path):
+    selected = set()
+    for relative in FIXED_FILES:
+        path = root / relative
+        if path.is_file() and not should_omit(Path(relative)):
+            selected.add(Path(relative))
+    for pattern in SOURCE_GLOBS:
+        for path in root.glob(pattern):
+            relative = path.relative_to(root)
+            if path.is_file() and not should_omit(relative):
+                selected.add(relative)
+    return sorted(selected, key=lambda p: p.as_posix().lower())
+
+
+def redact_config(text: str) -> str:
     try:
-        output = subprocess.check_output(
-            ['tree', '-I', 'build|.gradle|.idea|.cxx|captures|msquic|libsodium|libsodium-stable'], 
-            text=True
-        )
-        log_success("Thu thập sơ đồ cây Android thành công!")
-        return output
-    except Exception as e:
-        log_info(f"Không thể chạy lệnh tree: {e}")
-        return "Tree command not available.\n"
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return "[config omitted: invalid JSON]\n"
+
+    def scrub(value):
+        if isinstance(value, dict):
+            return {
+                key: ("[REDACTED]" if SECRET_KEY.search(str(key)) else scrub(item))
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        return value
+
+    return json.dumps(scrub(data), ensure_ascii=False, indent=2) + "\n"
+
+
+def read_text(root: Path, relative: Path) -> str:
+    path = root / relative
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if relative.as_posix() == "app/src/main/assets/config.json":
+        text = redact_config(text)
+    return text
+
 
 def main():
-    log_info("Khởi động hệ thống gom mã nguồn ANDROID CLIENT v2.0 (Đã fix chặn thư viện)")
-    
-    files_to_pack = []
-    priority_files = ["AndroidManifest.xml", "build.gradle", "build.gradle.kts"]
-    
-    log_debug("Bắt đầu quét sâu dự án Android...")
-    for root, dirs, files in os.walk('.'):
-        # Chặn ngay từ vòng gửi xe các thư mục rác
-        dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-        
-        for file in files:
-            file_path = os.path.relpath(os.path.join(root, file), '.')
-            if file == "compress_code.py" or file.startswith('.'):
-                continue
-                
-            ext = os.path.splitext(file)[1]
-            if ext in VALID_EXTENSIONS or file in priority_files:
-                if file_path not in files_to_pack:
-                    files_to_pack.append(file_path)
+    root = Path.cwd().resolve()
+    if not (root / "app/src/main").is_dir():
+        raise SystemExit("Chạy script từ thư mục gốc Android Studio (có app/src/main).")
 
-    log_info(f"Phát hiện [{len(files_to_pack)}] file mã nguồn Android cần đóng gói.")
+    files = collect_files(root)
+    if not files:
+        raise SystemExit("Không tìm thấy file Android phù hợp để gom.")
 
-    file_index = 0
-    current_lines = []
-    
-    tree_structure = run_tree_command()
-    current_lines.append("==================================================\n")
-    current_lines.append("📂 ANDROID PROJECT TREE STRUCTURE OUTPUT\n")
-    current_lines.append("==================================================\n")
-    current_lines.append(tree_structure)
-    current_lines.append("\n\n")
+    run_ts = timestamp()
+    output_index = 0
+    buffer = []
+    outputs = []
 
-    for file_path in files_to_pack:
-        log_debug(f"Đang bóc tách file: {file_path}")
+    def flush():
+        nonlocal output_index, buffer
+        if not buffer:
+            return
+        name = f"{PREFIX}{output_index}_{run_ts}.txt"
+        (root / name).write_text("".join(buffer), encoding="utf-8")
+        outputs.append((name, len(buffer)))
+        log(f"Đã ghi {name}: {len(buffer)} dòng")
+        output_index += 1
+        buffer = []
+
+    buffer.extend([
+        "ANDROID SOURCE BUNDLE (chỉ mã app và cấu hình liên quan)\n",
+        f"Root: {root}\n",
+        "Third-party/vendor, build output, binary, log, backup và file cũ đã bỏ qua.\n",
+        "config.json được giữ cấu trúc nhưng các trường bí mật đã che.\n\n",
+        "--- INCLUDED FILES ---\n",
+    ])
+    buffer.extend(f"{path.as_posix()}\n" for path in files)
+    buffer.append("\n")
+
+    for relative in files:
         try:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.readlines()
-        except Exception as e:
-            log_info(f"Bỏ qua file {file_path}: {e}")
+            content = read_text(root, relative).splitlines(keepends=True)
+        except (OSError, UnicodeError) as exc:
+            log(f"Bỏ qua {relative}: {exc}")
             continue
 
-        file_header = f"--- START FILE PATH: {file_path} ---\n"
-        file_footer = f"\n--- END OF FILE: {file_path} ---\n\n"
-        
-        estimated_lines = len(current_lines) + len(content) + 2
-        
-        if estimated_lines > MAX_LINES_PER_FILE and len(current_lines) > 5:
-            output_name = f"{PREFIX}{file_index}.txt"
-            log_info(f"Đạt giới hạn dòng. Đang xuất container: {output_name}")
-            with open(output_name, 'w', encoding='utf-8') as out_f:
-                out_f.writelines(current_lines)
-            log_success(f"Ghi thành công: {output_name} ({len(current_lines)} dòng)")
-            file_index += 1
-            current_lines = []
+        block = [f"--- START FILE PATH: {relative.as_posix()} ---\n", *content,
+                 f"\n--- END OF FILE: {relative.as_posix()} ---\n\n"]
+        if buffer and len(buffer) + len(block) > MAX_LINES_PER_FILE:
+            flush()
+        buffer.extend(block)
+    flush()
 
-        current_lines.append(file_header)
-        current_lines.extend(content)
-        current_lines.append(file_footer)
+    log(f"Hoàn tất: {len(files)} file nguồn/config đã gom thành {len(outputs)} file Android.")
 
-    if current_lines:
-        output_name = f"{PREFIX}{file_index}.txt"
-        log_info(f"Đang đóng gói container cuối cùng: {output_name}")
-        with open(output_name, 'w', encoding='utf-8') as out_f:
-            out_f.writelines(current_lines)
-        log_success(f"Đóng gói hoàn tất: {output_name} ({len(current_lines)} dòng)")
-
-    print(f"\n==========================================================================")
-    print(f"🏆 PIPELINE HOÀN THÀNH MỸ MÃN LÚC [{get_realtime_ts()}]")
-    print(f"👉 Mã nguồn Android được nén từ {PREFIX}0.txt đến {PREFIX}{file_index}.txt")
-    print(f"==========================================================================")
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,158 @@
+package com.example.transfer_server
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
+import androidx.core.app.NotificationCompat
+import com.example.app.network.RealtimeLogger
+
+class ZhiAuthService : Service() {
+    private val TAG = "ZHI_SERVICE"
+    private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var networkCallback: ConnectivityManager.NetworkCallback
+    private var isInitialCallback = true
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val deathWarningHandled = AtomicBoolean(false)
+    private val deathWarningPoll = object : Runnable {
+        override fun run() {
+            if (ZhiAuthNative.consumeDeathWarning()) {
+                handleServerDeathWarning()
+            } else {
+                mainHandler.postDelayed(this, 400)
+            }
+        }
+    }
+
+    private fun handleServerDeathWarning() {
+        if (!deathWarningHandled.compareAndSet(false, true)) return
+        mainHandler.removeCallbacks(deathWarningPoll)
+        RealtimeLogger.e(TAG, "Server gửi 0xDE: phiên đã bị thu hồi; đang dừng tunnel.")
+        getSharedPreferences("HuangQuicPrefs", Context.MODE_PRIVATE)
+            .edit().remove("session_token").apply()
+
+        Thread {
+            runCatching { ZhiAuthNative.shutdownQuic() }
+            runCatching { ZhiAuthNative.shutdownKcp() }
+            stopSelf()
+        }.start()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val channelId = "ZhiAuth_Channel"
+        val channel = NotificationChannel(channelId, "ZhiAuth Background", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        
+        val notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("ZhiAuth V6.0")
+            .setContentText("Trục KCP C++ đang bảo vệ luồng dữ liệu...")
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        startForeground(1999, notification)
+
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ZhiAuth::KcpWakeLock")
+        wakeLock?.acquire()
+
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (isInitialCallback) {
+                    isInitialCallback = false
+                    return
+                }
+                RealtimeLogger.w(TAG, "Phát hiện có sóng mạng hoặc đổi Wi-Fi! Đang Re-Auth UFW...")
+
+                Thread {
+                    // 🔥 CHỜ 2 GIÂY ĐỂ OS ANDROID CẬP NHẬT XONG BẢNG ĐỊNH TUYẾN ARP
+                    Thread.sleep(2000)
+
+                    NetworkConfig.SERVER_IP = NetworkConfig.discoverBestRouteSync()
+
+                    val prefs = getSharedPreferences("HuangQuicPrefs", Context.MODE_PRIVATE)
+                    val token = prefs.getString("session_token", "") ?: ""
+
+                    if (token.isEmpty()) {
+                        RealtimeLogger.e(TAG, "❌ Không tìm thấy Session Token, hãy đăng nhập lại!")
+                        return@Thread
+                    }
+
+                    val realLan = ZhiAuthNative.getDeviceIps().split("|").getOrNull(0) ?: "NONE"
+                    val realTs = ZhiAuthNative.getDeviceIps().split("|").getOrNull(1) ?: "NONE"
+                    
+                    // 🔥 BẮN LÊN GÓI ROAM_REQ VỚI TOKEN BẢO MẬT, KHÔNG BẮN PASSWORD NỮA
+                    val authPayload = "ROAM_REQ|TOKEN:$token|LAN:$realLan|TS:$realTs|HWID:${NetworkConfig.HW_ID}"
+
+                    ZhiAuthNative.shutdownQuic()
+                    ZhiAuthNative.initMsQuic(NetworkConfig.SERVER_IP, NetworkConfig.AUTH_PORT.toInt(), NetworkConfig.QUIC_PORT.toInt())
+
+                    val result = ZhiAuthNative.authMsQuic(authPayload)
+                    if (result.startsWith("AUTH_SUCCESS")) {
+                        val parts = result.split("|")
+                        if (parts.size < 10) {
+                            RealtimeLogger.e(TAG, "❌ [ROAMING] Phản hồi AUTH_SUCCESS thiếu trường port/tuning.")
+                            return@Thread
+                        }
+
+                        NetworkConfig.QUIC_PORT = parts[2]
+                        NetworkConfig.KCP_PORT = parts[3]
+
+                        ZhiAuthNative.shutdownQuic()
+                        val quicReady = ZhiAuthNative.initMsQuic(
+                            NetworkConfig.SERVER_IP,
+                            NetworkConfig.AUTH_PORT.toInt(),
+                            parts[2].toInt()
+                        )
+
+                        ZhiAuthNative.shutdownKcp()
+                        val kcpReady = ZhiAuthNative.initKcp(
+                            NetworkConfig.SERVER_IP,
+                            parts[3].toInt(),
+                            NetworkConfig.MASTER_SYM_KEY,
+                            NetworkConfig.QUIC_MTU,
+                            parts[4].toInt(),
+                            parts[5].toInt(),
+                            parts[6].toInt(),
+                            parts[7].toInt(),
+                            parts[8].toInt(),
+                            parts[9].toInt()
+                        )
+
+                        if (quicReady && kcpReady) {
+                            RealtimeLogger.i(TAG, "✅ [ROAMING] Đã nối lại QUIC/KCP bằng IP và port mới.")
+                        } else {
+                            RealtimeLogger.e(TAG, "❌ [ROAMING] Không khởi tạo lại được tunnel.")
+                        }
+                    } else {
+                        RealtimeLogger.e(TAG, "❌ [ROAMING] Server từ chối Token hoặc chệch mã HWID!")
+                    }
+                }.start()
+            }
+            override fun onLost(network: Network) {
+                RealtimeLogger.e(TAG, "Mất sóng mạng! Chờ C++ Core xử lý...")
+            }
+        }
+        connectivityManager.registerDefaultNetworkCallback(networkCallback)
+        mainHandler.post(deathWarningPoll)
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(deathWarningPoll)
+        wakeLock?.takeIf { it.isHeld }?.release()
+        connectivityManager.unregisterNetworkCallback(networkCallback)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
