@@ -1,5 +1,7 @@
 #include "system/sys_utils.hpp"
 #include "common/logger.h"
+#include <sodium.h>
+#include <cstdio>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -12,27 +14,95 @@
 #include <netdb.h>
 
 std::string SysUtils::get_hardware_fingerprint() {
-    struct ifreq ifr; struct ifconf ifc; char buf[1024];
+    auto read_id = [](const char* path) {
+        std::ifstream in(path);
+        std::string value;
+        std::getline(in, value);
+        while (!value.empty() &&
+               (value.back() == '\r' || value.back() == '\n' ||
+                value.back() == ' ' || value.back() == '\t')) {
+            value.pop_back();
+        }
+        return value;
+    };
+
+    auto usable_id = [](const std::string& value) {
+        if (value.empty() || value == "Not Specified" ||
+            value == "not specified") return false;
+        return value.find_first_not_of("0-") != std::string::npos;
+    };
+
+    std::string machine_id = read_id("/etc/machine-id");
+    if (!usable_id(machine_id))
+        machine_id = read_id("/var/lib/dbus/machine-id");
+    if (!usable_id(machine_id)) machine_id.clear();
+
+    std::string board_uuid = read_id("/sys/class/dmi/id/product_uuid");
+    if (!usable_id(board_uuid)) board_uuid.clear();
+
+    if (!machine_id.empty() || !board_uuid.empty()) {
+        if (sodium_init() >= 0) {
+            const std::string material =
+                "ZHIAUTH-LINUX-HWID-V2|" + machine_id + "|" + board_uuid;
+
+            unsigned char digest[crypto_hash_sha256_BYTES];
+            crypto_hash_sha256(
+                digest,
+                reinterpret_cast<const unsigned char*>(material.data()),
+                static_cast<unsigned long long>(material.size()));
+
+            char hex[crypto_hash_sha256_BYTES * 2 + 1];
+            for (size_t i = 0; i < crypto_hash_sha256_BYTES; ++i)
+                std::snprintf(hex + i * 2, sizeof(hex) - i * 2, "%02x", digest[i]);
+            hex[sizeof(hex) - 1] = '\0';
+
+            const std::string fingerprint = "LINUX-SYSID-V2:" + std::string(hex);
+            ZHI_LOG_INFO("[SYS-HW] fingerprint=" + fingerprint +
+                         " source=machine-id+dmi-uuid");
+            return fingerprint;
+        }
+
+        ZHI_LOG_ERR("[SYS-HW] sodium_init failed; falling back to interface MAC.");
+    }
+
+    // Fallback for Linux systems that expose neither machine-id nor DMI UUID.
+    struct ifreq ifr {};
+    struct ifconf ifc {};
+    char buf[1024] = {};
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-    if (sock == -1) return "UNKNOWN_HW_ID";
-    ifc.ifc_len = sizeof(buf); ifc.ifc_buf = buf;
-    if (ioctl(sock, SIOCGIFCONF, &ifc) == -1) { close(sock); return "UNKNOWN_HW_ID"; }
+    if (sock < 0) return "UNKNOWN_HW_ID";
+
+    ifc.ifc_len = sizeof(buf);
+    ifc.ifc_buf = buf;
+    if (ioctl(sock, SIOCGIFCONF, &ifc) == -1) {
+        close(sock);
+        return "UNKNOWN_HW_ID";
+    }
+
     struct ifreq* it = ifc.ifc_req;
     const struct ifreq* const end = it + (ifc.ifc_len / sizeof(struct ifreq));
-    std::string mac_str = "UNKNOWN_HW_ID";
+    std::string mac = "UNKNOWN_HW_ID";
+
     for (; it != end; ++it) {
-        strcpy(ifr.ifr_name, it->ifr_name);
-        if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_LOOPBACK)) {
-            if (ioctl(sock, SIOCGIFHWADDR, &ifr) == 0) {
-                char mac[18]; unsigned char* ptr = (unsigned char*)&ifr.ifr_hwaddr.sa_data;
-                snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", ptr[0], ptr[1], ptr[2], ptr[3], ptr[4], ptr[5]);
-                mac_str = mac; if (mac_str != "00:00:00:00:00:00") break;
-            }
+        std::strncpy(ifr.ifr_name, it->ifr_name, sizeof(ifr.ifr_name) - 1);
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1] = '\0';
+
+        if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0 &&
+            !(ifr.ifr_flags & IFF_LOOPBACK) &&
+            ioctl(sock, SIOCGIFHWADDR, &ifr) == 0) {
+            unsigned char* b =
+                reinterpret_cast<unsigned char*>(&ifr.ifr_hwaddr.sa_data);
+            char value[18];
+            std::snprintf(value, sizeof(value), "%02X:%02X:%02X:%02X:%02X:%02X",
+                          b[0], b[1], b[2], b[3], b[4], b[5]);
+            mac = value;
+            if (mac != "00:00:00:00:00:00") break;
         }
     }
+
     close(sock);
-    ZHI_LOG_INFO("[SYS-HW] Trích xuất vân tay phần cứng (MAC): " + mac_str);
-    return mac_str;
+    ZHI_LOG_WARN("[SYS-HW] Stable system ID unavailable; using interface MAC fallback=" + mac);
+    return mac;
 }
 
 void SysUtils::auto_detect_ips(std::string& out_lan, std::string& out_ts) {

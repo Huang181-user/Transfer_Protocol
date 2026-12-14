@@ -13,12 +13,24 @@
 #include <sys/stat.h>
 
 extern VfsClient* g_vfs_client;
+extern bool trigger_emergency_reauth();
+
 std::string g_remote_base;
 std::atomic<uint32_t> g_req_id{1};
+static unsigned char g_kcp_mount_context = 0;
+static unsigned char g_quic_mount_context = 0;
+static std::atomic<bool> g_kcp_primary{true};
 
 struct FileMeta { bool is_dir; uint64_t size; uint32_t mode; time_t exp; uint64_t mtime; uint64_t ctime; uint64_t atime; };
 static std::unordered_map<std::string, FileMeta> g_ram_cache;
 static std::mutex g_cache_mtx;
+
+// Hàm kiểm tra RPC trả về CỦA CÁC THAO TÁC FILE (Bỏ đoạn check 0xFF tử hình ở đây)
+static bool is_rpc_ok(const std::vector<uint8_t>& res) {
+    if (res.size() < sizeof(VfsPacketHeader)) return false;
+    const VfsPacketHeader* hdr = reinterpret_cast<const VfsPacketHeader*>(res.data());
+    return hdr->opcode != VfsOpcode::OP_ERROR;
+}
 
 void InjectBulkCache(const std::string& parentPath, const std::vector<uint8_t>& payload) {
     std::lock_guard<std::mutex> lock(g_cache_mtx);
@@ -58,86 +70,66 @@ void RemoveFromRAMCache(const std::string& fullPath) {
 }
 
 std::vector<uint8_t> DispatchRpc(VfsOpcode opcode, const std::string& path, uint64_t offset, uint32_t reqLen, const std::vector<uint8_t>& in_data, int override_kcp = -1, bool is_async = false) {
-    uint32_t req_id = g_req_id.fetch_add(1);
-    uint32_t data_len = (opcode == VfsOpcode::OP_READ) ? reqLen : in_data.size();
-    std::vector<uint8_t> req(sizeof(VfsPacketHeader) + path.size() + in_data.size());
-    
-    VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(req.data());
-    hdr->magic = 0x5A484941; hdr->opcode = opcode; 
-    if (g_vfs_client) {
-        hdr->session_id = ((uint64_t)g_vfs_client->get_client_id() << 32) | req_id;
-    } else {
-        hdr->session_id = req_id;
-    }
-    hdr->offset = offset; hdr->data_len = data_len; hdr->path_len = path.size();
-
-    memcpy(req.data() + sizeof(VfsPacketHeader), path.data(), path.size());
-    if (!in_data.empty()) memcpy(req.data() + sizeof(VfsPacketHeader) + path.size(), in_data.data(), in_data.size());
-
     bool use_kcp = true;
     if (override_kcp != -1) {
         use_kcp = (override_kcp == 1);
-    } else if (fuse_get_context() != nullptr && fuse_get_context()->private_data != nullptr) {
-        use_kcp = (bool)fuse_get_context()->private_data;
-    }
-    
-    if (use_kcp && g_vfs_client) {
-        if (is_async) {
-            g_vfs_client->send_rpc_async(req, req_id);
-            return {1}; // Fake response thành công
-        } else {
-            auto res = g_vfs_client->send_rpc_sync(req, req_id);
-            if (!res.empty() && res.size() >= sizeof(VfsPacketHeader)) {
-                VfsPacketHeader* resHdr = reinterpret_cast<VfsPacketHeader*>(res.data());
-                if (resHdr->opcode != VfsOpcode::OP_ERROR) return res;
-            }
+    } else if (fuse_get_context() != nullptr) {
+        void* mount_context = fuse_get_context()->private_data;
+        if (mount_context == static_cast<void*>(&g_kcp_mount_context)) {
+            use_kcp = true;
+        } else if (mount_context == static_cast<void*>(&g_quic_mount_context)) {
+            use_kcp = false;
         }
     }
-    
-    if (is_async) {
-        MsQuicClient::send_vfs_async(req, req_id);
-        return {1};
-    } else {
-        auto fallback_res = MsQuicClient::send_vfs_sync(req, req_id);
-        if (!fallback_res.empty()) return fallback_res;
-        return {};
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        uint32_t req_id = g_req_id.fetch_add(1);
+        uint32_t data_len = (opcode == VfsOpcode::OP_READ) ? reqLen : in_data.size();
+        std::vector<uint8_t> req(sizeof(VfsPacketHeader) + path.size() + in_data.size());
+        
+        VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(req.data());
+        hdr->magic = 0x5A484941; hdr->opcode = opcode; 
+        if (g_vfs_client) {
+            hdr->session_id = ((uint64_t)g_vfs_client->get_client_id() << 32) | req_id;
+        } else {
+            hdr->session_id = req_id;
+        }
+        hdr->offset = offset; hdr->data_len = data_len; hdr->path_len = path.size();
+
+        memcpy(req.data() + sizeof(VfsPacketHeader), path.data(), path.size());
+        if (!in_data.empty()) memcpy(req.data() + sizeof(VfsPacketHeader) + path.size(), in_data.data(), in_data.size());
+
+        if (use_kcp && g_vfs_client && g_kcp_primary.load()) {
+            if (is_async) {
+                g_vfs_client->send_rpc_async(req, req_id);
+                return {1}; 
+            } else {
+                auto res = g_vfs_client->send_rpc_sync(req, req_id);
+                if (!res.empty() && res.size() >= sizeof(VfsPacketHeader)) return res;
+                g_kcp_primary.store(false);
+                ZHI_LOG_WARN("[FUSE-ROUTE][KCP-DOWN] KCP không trả lời; các lượt duyệt tiếp theo đi thẳng MsQuic cho tới khi reauth.");
+            }
+        }
+        
+        if (is_async) {
+            MsQuicClient::send_vfs_async(req, req_id);
+            return {1};
+        } else {
+            auto fallback_res = MsQuicClient::send_vfs_sync(req, req_id);
+            if (!fallback_res.empty() && fallback_res.size() >= sizeof(VfsPacketHeader)) {
+                ZHI_LOG_INFO("[FUSE-ROUTE][QUIC-RESPONSE] req_id=" + std::to_string(req_id) +
+                             " path=" + path + " bytes=" + std::to_string(fallback_res.size()));
+                return fallback_res;
+            }
+            ZHI_LOG_WARN("[FUSE-ROUTE][QUIC-NO-REPLY] req_id=" + std::to_string(req_id) +
+                         " path=" + path);
+        }
+
+        ZHI_LOG_WARN("[SHIELD-1&2] ⚠️ Kết nối bị đóng khi đang thao tác '" + path + "' (Thử nghiệm " + std::to_string(attempt+1) + "/3). Tự động Re-Auth bằng Token và lưu lại...");
+        if (!trigger_emergency_reauth()) std::this_thread::sleep_for(std::chrono::seconds(2));
     }
+    return {};
 }
-
-struct WriteBuffer {
-    std::mutex mu;
-    std::string realPath;
-    uint64_t startOffset;
-    std::vector<uint8_t> data;
-    bool isFlushing;
-    bool use_kcp;
-};
-
-// static std::unordered_map<std::string, std::shared_ptr<WriteBuffer>> g_write_buffers;
-// static std::mutex g_wb_mtx;
-
-// void FlushChunkAsync(std::shared_ptr<WriteBuffer> wb, bool forceAll) {
-//     while (true) {
-//         wb->mu.lock();
-//         if (wb->data.empty() || (!forceAll && wb->data.size() < 2097152)) {
-//             wb->isFlushing = false;
-//             wb->mu.unlock();
-//             return;
-//         }
-
-//         size_t toSendLen = wb->data.size();
-//         if (toSendLen > 2097152) toSendLen = 2097152;
-
-//         std::vector<uint8_t> chunk(wb->data.begin(), wb->data.begin() + toSendLen);
-//         uint64_t currentOffset = wb->startOffset;
-
-//         wb->startOffset += toSendLen;
-//         wb->data.erase(wb->data.begin(), wb->data.begin() + toSendLen);
-//         wb->mu.unlock();
-
-//         DispatchRpc(VfsOpcode::OP_WRITE, wb->realPath, currentOffset, 0, chunk, wb->use_kcp ? 1 : 0);
-//     }
-// }
 
 static int vfs_getattr(const char* path, struct stat* stbuf, struct fuse_file_info* fi) {
     memset(stbuf, 0, sizeof(struct stat));
@@ -160,7 +152,7 @@ static int vfs_getattr(const char* path, struct stat* stbuf, struct fuse_file_in
     }
 
     auto res = DispatchRpc(VfsOpcode::OP_STAT, full_path, 0, 0, {});
-    if (res.size() < sizeof(VfsPacketHeader) + 37) return -ENOENT;
+    if (!is_rpc_ok(res) || res.size() < sizeof(VfsPacketHeader) + 37) return -ENOENT;
 
     uint8_t* payload = res.data() + sizeof(VfsPacketHeader);
     uint64_t size; memcpy(&size, payload, 8); uint8_t isDir = payload[8];
@@ -190,7 +182,7 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
     filler(buf, ".", NULL, 0, static_cast<fuse_fill_dir_flags>(0)); filler(buf, "..", NULL, 0, static_cast<fuse_fill_dir_flags>(0));
 
     auto res = DispatchRpc(VfsOpcode::OP_LIST, full_path, 0, 0, {});
-    if (res.size() <= sizeof(VfsPacketHeader)) return 0;
+    if (!is_rpc_ok(res) || res.size() <= sizeof(VfsPacketHeader)) return 0;
     InjectBulkCache(full_path, res);
 
     uint8_t* p = res.data() + sizeof(VfsPacketHeader);
@@ -208,7 +200,7 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
         struct stat st; memset(&st, 0, sizeof(st));
         st.st_ino = string_to_ino(full_path + "/" + name);
         st.st_mode = isDir ? (S_IFDIR | 0777) : mode;
-        st.st_size = size; st.st_mtime = mtime; st.st_ctime = ctime; st.st_atime = atime; st.st_mtime = mtime; st.st_ctime = ctime; st.st_atime = atime;
+        st.st_size = size; st.st_mtime = mtime; st.st_ctime = ctime; st.st_atime = atime;
         filler(buf, name.c_str(), &st, 0, static_cast<fuse_fill_dir_flags>(0));
     }
     return 0;
@@ -218,33 +210,30 @@ static int vfs_read(const char* path, char* buf, size_t size, off_t offset, stru
     std::string full_path = g_remote_base;
     if (std::string(path) != "/") full_path += path;
     auto res = DispatchRpc(VfsOpcode::OP_READ, full_path, offset, size, {});
-    if (res.size() <= sizeof(VfsPacketHeader)) return -EIO;
-    size_t data_sz = res.size() - sizeof(VfsPacketHeader); memcpy(buf, res.data() + sizeof(VfsPacketHeader), data_sz);
+    if (!is_rpc_ok(res)) return -EIO;
+    size_t data_sz = res.size() - sizeof(VfsPacketHeader);
+    if (data_sz > 0) memcpy(buf, res.data() + sizeof(VfsPacketHeader), data_sz);
     return data_sz;
 }
 
 static int vfs_write(const char* path, const char* buf, size_t size, off_t offset, struct fuse_file_info* fi) {
     std::string full_path = g_remote_base;
     if (std::string(path) != "/") full_path += path;
-    
     RemoveFromRAMCache(full_path);
-
     if (size == 0) {
-        DispatchRpc(VfsOpcode::OP_WRITE, full_path, offset, 0, {}, -1, false);
-        return 0;
+        auto res = DispatchRpc(VfsOpcode::OP_WRITE, full_path, offset, 0, {}, -1, false);
+        return is_rpc_ok(res) ? 0 : -EIO;
     }
-    
     std::vector<uint8_t> data(buf, buf + size);
-    // 🔥 GỌI ASYNC GHI FILE SIÊU TỐC, KHÔNG CẦN CHỜ!
-    auto res = DispatchRpc(VfsOpcode::OP_WRITE, full_path, offset, 0, data, -1, true);
-    return res.empty() ? -EIO : size;
+    auto res = DispatchRpc(VfsOpcode::OP_WRITE, full_path, offset, 0, data, -1, false);
+    return is_rpc_ok(res) ? size : -EIO;
 }
 
 static int vfs_mkdir(const char* path, mode_t mode) {
     std::string full_path = g_remote_base;
     if (std::string(path) != "/") full_path += path;
     auto res = DispatchRpc(VfsOpcode::OP_MKDIR, full_path, 0, 0, {});
-    return res.empty() ? -EIO : 0;
+    return is_rpc_ok(res) ? 0 : -EIO;
 }
 
 static int vfs_unlink(const char* path) {
@@ -252,49 +241,51 @@ static int vfs_unlink(const char* path) {
     if (std::string(path) != "/") full_path += path;
     RemoveFromRAMCache(full_path);
     auto res = DispatchRpc(VfsOpcode::OP_DELETE, full_path, 0, 0, {});
-    return res.empty() ? -EIO : 0;
+    return is_rpc_ok(res) ? 0 : -EIO;
 }
 
 static int vfs_rmdir(const char* path) { return vfs_unlink(path); }
+
 static int vfs_rename(const char* oldpath, const char* newpath, unsigned int flags) {
     std::string full_old = g_remote_base; if (std::string(oldpath) != "/") full_old += oldpath;
     std::string full_new = g_remote_base; if (std::string(newpath) != "/") full_new += newpath;
     RemoveFromRAMCache(full_old); RemoveFromRAMCache(full_new);
     std::vector<uint8_t> new_p(full_new.begin(), full_new.end());
     auto res = DispatchRpc(VfsOpcode::OP_RENAME, full_old, 0, 0, new_p);
-    return res.empty() ? -EIO : 0;
+    return is_rpc_ok(res) ? 0 : -EIO;
 }
 
 static int vfs_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
     std::string full_path = g_remote_base;
     if (std::string(path) != "/") full_path += path;
     auto res = DispatchRpc(VfsOpcode::OP_WRITE, full_path, 0, 0, {}); 
-    return res.empty() ? -EIO : 0;
+    return is_rpc_ok(res) ? 0 : -EIO;
 }
 
 static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
     std::string full_path = g_remote_base;
     if (std::string(path) != "/") full_path += path;
     RemoveFromRAMCache(full_path);
-    auto res = DispatchRpc(VfsOpcode::OP_TRUNCATE, full_path, size, 0, {}); return res.empty() ? -EIO : 0;
+    auto res = DispatchRpc(VfsOpcode::OP_TRUNCATE, full_path, size, 0, {});
+    return is_rpc_ok(res) ? 0 : -EIO;
 }
 
 static int vfs_open(const char* path, struct fuse_file_info* fi) { return 0; }
 static int vfs_fsync(const char* path, int isdatasync, struct fuse_file_info* fi) { return 0; }
-
-static int vfs_flush(const char* path, struct fuse_file_info* fi) {
-    // 🔥 Đã xóa bộ đệm rườm rà, trả về 0 luôn cho nhẹ nợ
-    return 0;
-}
+static int vfs_flush(const char* path, struct fuse_file_info* fi) { return 0; }
 
 static struct fuse_operations vfs_oper = {
     .getattr = vfs_getattr, .mkdir = vfs_mkdir, .unlink = vfs_unlink, .rmdir = vfs_rmdir, .rename = vfs_rename, .truncate = vfs_truncate,
     .open = vfs_open, .read = vfs_read, .write = vfs_write, .flush = vfs_flush, .fsync = vfs_fsync, .readdir = vfs_readdir, .create = vfs_create,
 };
 
+void FuseDriver::reset_kcp_primary() {
+    g_kcp_primary.store(true);
+    ZHI_LOG_INFO("[FUSE-ROUTE] Reauth xong; cho phép thử KCP lại.");
+}
+
 int FuseDriver::start_fuse(const std::string& mountpoint, const std::string& remote_base, bool use_kcp) {
     g_remote_base = remote_base;
-    // Bỏ max_read và max_write đi vì libfuse3 trên Linux không hỗ trợ nhồi vào argv
     char* argv[] = { 
         (char*)"zhiauth_fuse", 
         (char*)mountpoint.c_str(), 
@@ -302,6 +293,10 @@ int FuseDriver::start_fuse(const std::string& mountpoint, const std::string& rem
         (char*)"-o", 
         (char*)"allow_other,kernel_cache,auto_cache" 
     };
-    ZHI_LOG_INFO("[FUSE-DRIVER] Kích hoạt Ổ đĩa ảo C++ tại: " + mountpoint);
-    return fuse_main(5, argv, &vfs_oper, (void*)use_kcp);
+    ZHI_LOG_INFO("[FUSE-DRIVER] mount=" + mountpoint + " backend=" +
+                 std::string(use_kcp ? "KCP (MsQuic fallback)" : "MsQuic"));
+    void* mount_context = use_kcp
+        ? static_cast<void*>(&g_kcp_mount_context)
+        : static_cast<void*>(&g_quic_mount_context);
+    return fuse_main(5, argv, &vfs_oper, mount_context);
 }
