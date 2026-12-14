@@ -17,7 +17,12 @@
 
 using asio::ip::udp;
 
-static std::unordered_map<std::string, std::string> g_kcp_ip_uds_map;
+struct VfsRouteBinding {
+    std::string uds_path;
+    bool use_app_crypto = true;
+    std::string token_hash;
+};
+static std::unordered_map<std::string, VfsRouteBinding> g_kcp_ip_uds_map;
 static std::mutex g_kcp_ip_uds_mutex;
 static std::queue<std::function<void()>> g_task_queue;
 static std::mutex g_task_mutex;
@@ -36,11 +41,44 @@ static bool recv_all(int fd, void* buf, size_t len) {
     return true;
 }
 
-void vfs_register_ip_uds(const std::string& ip, const std::string& uds_path) {
-    std::lock_guard<std::mutex> lock(g_kcp_ip_uds_mutex); g_kcp_ip_uds_map[ip] = uds_path;
+void vfs_register_ip_uds(const std::string& ip, const std::string& uds_path,
+                         bool use_app_crypto, const std::string& token_hash) {
+    std::lock_guard<std::mutex> lock(g_kcp_ip_uds_mutex);
+    g_kcp_ip_uds_map[ip] = VfsRouteBinding{uds_path, use_app_crypto, token_hash};
+    ZHI_LOG_INFO("[APP-CRYPTO][ROUTE-BIND] ip=" + ip +
+                 " mode=" + std::string(use_app_crypto ? "CryptoBox-ON" : "CryptoBox-OFF") +
+                 " uds=" + uds_path);
 }
-std::string vfs_get_uds_by_ip(const std::string& ip) {
-    std::lock_guard<std::mutex> lock(g_kcp_ip_uds_mutex); return g_kcp_ip_uds_map.count(ip) ? g_kcp_ip_uds_map[ip] : "";
+static VfsRouteBinding vfs_get_route_by_ip(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(g_kcp_ip_uds_mutex);
+    auto it = g_kcp_ip_uds_map.find(ip);
+    return it == g_kcp_ip_uds_map.end() ? VfsRouteBinding{} : it->second;
+}
+static bool encode_app_payload(const std::vector<uint8_t>& plain, const std::string& key,
+                               bool use_crypto, std::vector<uint8_t>& wire) {
+    if (use_crypto) {
+        const bool ok = CryptoBox::encrypt_payload(plain, key, wire);
+        ZHI_LOG_DEBUG("[APP-CRYPTO][TX] mode=ON bytes=" + std::to_string(plain.size()) +
+                      " result=" + std::string(ok ? "ok" : "FAILED"));
+        return ok;
+    }
+    wire = plain;
+    ZHI_LOG_DEBUG("[APP-CRYPTO][TX] mode=OFF bytes=" + std::to_string(plain.size()) +
+                  " result=raw-over-Tailscale");
+    return true;
+}
+static bool decode_app_payload(const std::vector<uint8_t>& wire, const std::string& key,
+                               bool use_crypto, std::vector<uint8_t>& plain) {
+    if (use_crypto) {
+        const bool ok = CryptoBox::decrypt_payload(wire, key, plain);
+        ZHI_LOG_DEBUG("[APP-CRYPTO][RX] mode=ON bytes=" + std::to_string(wire.size()) +
+                      " result=" + std::string(ok ? "ok" : "FAILED"));
+        return ok;
+    }
+    plain = wire;
+    ZHI_LOG_DEBUG("[APP-CRYPTO][RX] mode=OFF bytes=" + std::to_string(wire.size()) +
+                  " result=raw-over-Tailscale");
+    return true;
 }
 
 VfsServer::VfsServer(uint16_t port, const std::string& master_sym_key, int nodelay, int interval, int resend, int nc, int snd_wnd, int rcv_wnd) 
@@ -59,6 +97,94 @@ uint64_t VfsServer::get_last_active_time(const std::string& ip) {
         }
     }
     return max_time;
+}
+
+
+void VfsServer::send_death_warning(const std::string& username) {
+    const std::string target_uds =
+        "/home/huang/zhiauth/run/zhiauth_kcp_" + username + ".sock";
+    std::vector<KcpSession> targets;
+
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        for (const auto& item : sessions_) {
+            if (item.second.uds_path == target_uds) targets.push_back(item.second);
+        }
+    }
+
+    if (targets.empty()) {
+        ZHI_LOG_WARN("[WATCHDOG] Không tìm thấy KCP session để gửi 0xDE cho user: " + username);
+        return;
+    }
+
+    VfsPacketHeader header{};
+    header.magic = 0x5A484941;
+    header.opcode = VfsOpcode::OP_DEATH_WARNING;
+    std::vector<uint8_t> plaintext(sizeof(VfsPacketHeader), 0);
+    std::memcpy(plaintext.data(), &header, sizeof(header));
+
+    size_t sent_count = 0;
+    for (auto& session : targets) {
+        if (!session.kcp_mtx || !session.kcp_cb) continue;
+
+        std::vector<uint8_t> encrypted;
+        if (!encode_app_payload(plaintext, master_sym_key_, session.use_app_crypto, encrypted)) continue;
+
+        std::lock_guard<std::mutex> lock(*session.kcp_mtx);
+        if (ikcp_send(session.kcp_cb,
+                      reinterpret_cast<const char*>(encrypted.data()),
+                      static_cast<int>(encrypted.size())) >= 0) {
+            ikcp_flush(session.kcp_cb);
+            ++sent_count;
+        }
+    }
+
+    ZHI_LOG_INFO("[WATCHDOG] Đã gửi OP_DEATH_WARNING (0xDE) qua KCP cho user "
+                 + username + "; số session: " + std::to_string(sent_count));
+}
+
+void VfsServer::send_logout_signal_for_token(const std::string& token_hash) {
+    std::vector<KcpSession> targets;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        for (const auto& item : sessions_) {
+            if (item.second.token_hash == token_hash)
+                targets.push_back(item.second);
+        }
+    }
+
+    if (targets.empty()) {
+        ZHI_LOG_WARN("[WATCHDOG] Không tìm thấy KCP session cho token " +
+                     token_hash.substr(0, 8) + "; không gửi được 0xDD.");
+        return;
+    }
+
+    VfsPacketHeader header{};
+    header.magic = 0x5A484941;
+    header.opcode = VfsOpcode::OP_LOGOUT;
+    std::vector<uint8_t> plaintext(sizeof(VfsPacketHeader), 0);
+    std::memcpy(plaintext.data(), &header, sizeof(header));
+
+    size_t sent_count = 0;
+    for (auto& session : targets) {
+        if (!session.kcp_mtx || !session.kcp_cb) continue;
+
+        std::vector<uint8_t> encrypted;
+        if (!encode_app_payload(plaintext, master_sym_key_,
+                                session.use_app_crypto, encrypted)) continue;
+
+        std::lock_guard<std::mutex> lock(*session.kcp_mtx);
+        if (ikcp_send(session.kcp_cb,
+                      reinterpret_cast<const char*>(encrypted.data()),
+                      static_cast<int>(encrypted.size())) >= 0) {
+            ikcp_flush(session.kcp_cb);
+            ++sent_count;
+        }
+    }
+
+    ZHI_LOG_INFO("[WATCHDOG] Đã gửi LOGOUT 0xDD cho token " +
+                 token_hash.substr(0, 8) + "; số KCP session: " +
+                 std::to_string(sent_count));
 }
 
 static void start_task_worker() {
@@ -102,9 +228,6 @@ int VfsServer::kcp_output_callback(const char* buf, int len, ikcpcb* kcp, void* 
     return 0;
 }
 
-// ======================================================================
-// 🚀 1. VÒNG LẶP HÚT CẠN (Đã mở khóa Đa Luồng)
-// ======================================================================
 void VfsServer::receive_loop() {
     while (is_running_) {
         std::error_code ec;
@@ -117,6 +240,7 @@ void VfsServer::receive_loop() {
 
         std::string ip = sender_endpoint_.address().to_string(); if(ip.find("::ffff:")==0) ip = ip.substr(7); std::string client_key = ip + ":" + std::to_string(sender_endpoint_.port());
         
+        const auto route = vfs_get_route_by_ip(ip);
         std::unique_lock<std::mutex> lock(session_mutex_);
         auto it = sessions_.find(client_key);
         if (it == sessions_.end()) {
@@ -130,9 +254,16 @@ void VfsServer::receive_loop() {
             ikcp_setmtu(new_session.kcp_cb, 1350); 
             new_session.kcp_cb->rx_minrto = 10; 
             new_session.kcp_cb->dead_link = 200;
-            new_session.uds_path = vfs_get_uds_by_ip(ip); if(new_session.uds_path.empty()) ZHI_LOG_WARN("[KCP-ENGINE] IP chưa Knocking: " + ip);
+            const auto route = vfs_get_route_by_ip(ip);
+            new_session.uds_path = route.uds_path;
+            new_session.token_hash = route.token_hash;
+            new_session.use_app_crypto = route.use_app_crypto;
+            ZHI_LOG_INFO("[KCP-SESSION][CREATE] peer=" + ip + ":" +
+                         std::to_string(sender_endpoint_.port()) +
+                         " crypto=" + std::string(new_session.use_app_crypto ? "ON" : "OFF") +
+                         " uds=" + (new_session.uds_path.empty() ? "UNBOUND" : new_session.uds_path));
+            if (new_session.uds_path.empty()) ZHI_LOG_WARN("[KCP-ENGINE] IP chưa Knocking: " + ip);
             
-            // 🔥 KHỞI TẠO TÀI SẢN RIÊNG CHO SESSION
             new_session.kcp_mtx = std::make_shared<std::mutex>();
             new_session.uds_fd = std::make_shared<int>(-1);
 
@@ -140,14 +271,62 @@ void VfsServer::receive_loop() {
             it = sessions_.find(client_key);
         }
         
+        if (!route.uds_path.empty()) {
+            it->second.uds_path = route.uds_path;
+            it->second.token_hash = route.token_hash;
+            it->second.use_app_crypto = route.use_app_crypto;
+        }
         it->second.last_active_time = time(NULL);
-        KcpSession current_session = it->second; // Bốc dữ liệu ra
-        lock.unlock(); // 🔥 MỞ KHÓA GLOBAL NGAY VÀ LUÔN CHO LUỒNG KHÁC VÀO!
+        KcpSession current_session = it->second; 
+        lock.unlock(); 
 
-        // Chỉ khóa KCP của riêng thằng Client này:
         std::lock_guard<std::mutex> kcp_lock(*current_session.kcp_mtx);
-        ikcp_input(current_session.kcp_cb, reinterpret_cast<const char*>(recv_buffer_.data()), bytes_recvd);
         
+        int kcp_res = ikcp_input(current_session.kcp_cb, reinterpret_cast<const char*>(recv_buffer_.data()), bytes_recvd);
+        
+        // 🔥 FIX PING PADDING LỖI: Server sẽ bóc nguyên gói UDP trần (không cắt 55 bytes nữa)
+        if (kcp_res < 0) { 
+            std::vector<uint8_t> raw_payload(recv_buffer_.data(), recv_buffer_.data() + bytes_recvd);
+            std::vector<uint8_t> plaintext;
+            
+            // Giải mã cục UDP trần bằng Libsodium
+            if (decode_app_payload(raw_payload, master_sym_key_, current_session.use_app_crypto, plaintext) && plaintext.size() >= sizeof(VfsPacketHeader)) {
+                VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(plaintext.data());
+                
+                if (hdr->opcode == VfsOpcode::OP_PING && hdr->magic == 0x5A484941) {
+                    
+                    // Lấy chính xác session_id thô (bỏ qua trò bit-shift dễ lỗi Endian)
+                    uint64_t full_session_id;
+                    memcpy(&full_session_id, plaintext.data() + 5, 8); 
+                    
+                    // Lấy ReqID (nửa dưới của 64-bit session_id) cho log
+                    uint32_t req_id = 0;
+                    memcpy(&req_id, plaintext.data() + 5, 4); // Cấu trúc Little-Endian: Nửa dưới nằm ở 4 byte đầu tiên của session_id
+                    
+                    ZHI_LOG_DEBUG("[DEBUG-SERVER-PING] 🟢 BẮT ĐƯỢC PING BYPASS TỪ UDP TRẦN | ReqID=" + std::to_string(req_id));
+
+                    VfsPacketHeader res_hdr;
+                    memset(&res_hdr, 0, sizeof(VfsPacketHeader));
+                    res_hdr.magic = 0x5A484941;
+                    res_hdr.opcode = VfsOpcode::OP_PING;
+                    
+                    // Dội lại y xì cái mảng byte session_id mà Client gửi, không biến đổi
+                    memcpy(&res_hdr.session_id, &full_session_id, 8); 
+
+                    std::vector<uint8_t> response_payload(sizeof(VfsPacketHeader));
+                    std::memcpy(response_payload.data(), &res_hdr, sizeof(VfsPacketHeader));
+                    
+                    std::vector<uint8_t> final_encrypted;
+                    if (encode_app_payload(response_payload, master_sym_key_, current_session.use_app_crypto, final_encrypted)) {
+                        // Bắn lại bằng UDP trần Bypass
+                        std::error_code ec; 
+                        socket_.send_to(asio::buffer(final_encrypted.data(), final_encrypted.size()), sender_endpoint_, 0, ec);
+                    }
+                }
+            }
+            continue; 
+        }
+
         int len;
         while ((len = ikcp_peeksize(current_session.kcp_cb)) > 0) {
             std::vector<uint8_t> encrypted_payload(len);
@@ -155,7 +334,6 @@ void VfsServer::receive_loop() {
             
             {
                 std::lock_guard<std::mutex> tlock(g_task_mutex);
-                // Vứt vào hàng đợi cho 8 Worker xé xác:
                 g_task_queue.push([this, current_session, encrypted_payload]() { 
                     process_kcp_payload(current_session, encrypted_payload); 
                 });
@@ -165,32 +343,43 @@ void VfsServer::receive_loop() {
     }
 }
 
-// ======================================================================
-// 🚀 2. WORKER XỬ LÝ (Tái sử dụng UDS Socket, Không đóng ống)
-// ======================================================================
 void VfsServer::process_kcp_payload(KcpSession session_copy, std::vector<uint8_t> encrypted_payload) {
     std::vector<uint8_t> plaintext;
-    if (!CryptoBox::decrypt_payload(encrypted_payload, master_sym_key_, plaintext)) return;
+    if (!decode_app_payload(encrypted_payload, master_sym_key_, session_copy.use_app_crypto, plaintext)) { ZHI_LOG_WARN("[KCP-RX][DROP] payload decode failed; peer session crypto mode=" + std::string(session_copy.use_app_crypto ? "ON" : "OFF")); return; }
     if (plaintext.size() < sizeof(VfsPacketHeader)) return;
 
     VfsPacketHeader* hdr = reinterpret_cast<VfsPacketHeader*>(plaintext.data());
+
     if (hdr->opcode == VfsOpcode::OP_PING) {
-        VfsPacketHeader res_hdr = *hdr;
+        uint64_t full_session_id;
+        memcpy(&full_session_id, plaintext.data() + 5, 8);
+        
+        uint32_t req_id = 0;
+        memcpy(&req_id, plaintext.data() + 5, 4); 
+        
+        ZHI_LOG_DEBUG("[DEBUG-SERVER-PING] 🟢 BẮT ĐƯỢC PING QUA KCP | ReqID=" + std::to_string(req_id));
+
+        VfsPacketHeader res_hdr;
+        memset(&res_hdr, 0, sizeof(VfsPacketHeader));
+        res_hdr.magic = 0x5A484941;
+        res_hdr.opcode = VfsOpcode::OP_PING;
+        
+        // Trả lại nguyên gốc session_id
+        memcpy(&res_hdr.session_id, &full_session_id, 8);
+
         std::vector<uint8_t> response_payload(sizeof(VfsPacketHeader));
         std::memcpy(response_payload.data(), &res_hdr, sizeof(VfsPacketHeader));
         std::vector<uint8_t> final_encrypted;
-        if (CryptoBox::encrypt_payload(response_payload, master_sym_key_, final_encrypted)) {
+        if (encode_app_payload(response_payload, master_sym_key_, session_copy.use_app_crypto, final_encrypted)) {
 	    std::lock_guard<std::mutex> kcp_lock(*session_copy.kcp_mtx); 
 	    ikcp_send(session_copy.kcp_cb, reinterpret_cast<const char*>(final_encrypted.data()), final_encrypted.size());
 	    ikcp_flush(session_copy.kcp_cb);
-            
         }
         return;
     }
 
     if (session_copy.uds_path.empty()) return;
 
-    // 🔥 MỖI WORKER MỞ 1 KẾT NỐI UDS ĐỘC LẬP (Tránh tuyệt đối lỗi trộn luồng stream)
     int uds_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (uds_fd < 0) return;
 
@@ -230,25 +419,21 @@ void VfsServer::process_kcp_payload(KcpSession session_copy, std::vector<uint8_t
     close(uds_fd);
 
     std::vector<uint8_t> final_encrypted;
-    if (CryptoBox::encrypt_payload(response_payload, master_sym_key_, final_encrypted)) {
+    if (encode_app_payload(response_payload, master_sym_key_, session_copy.use_app_crypto, final_encrypted)) {
         std::lock_guard<std::mutex> kcp_lock(*session_copy.kcp_mtx);
         ikcp_send(session_copy.kcp_cb, reinterpret_cast<const char*>(final_encrypted.data()), final_encrypted.size());
         ikcp_flush(session_copy.kcp_cb);
     }
 }
 
-// ======================================================================
-// 🚀 3. ÉP XUNG CLOCK: BƠM MÁU 1MS (Thay vì 5ms)
-// ======================================================================
 void VfsServer::kcp_update_loop() {
     while (is_running_) {
-        // AI Training cần I/O siêu tốc, hạ delay xuống 1ms!
         std::this_thread::sleep_for(std::chrono::milliseconds(1)); 
         uint32_t current_clock = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         
-        std::lock_guard<std::mutex> lock(session_mutex_); // Khóa map để duyệt
+        std::lock_guard<std::mutex> lock(session_mutex_);
         for (auto& pair : sessions_) {
-            std::lock_guard<std::mutex> kcp_lock(*pair.second.kcp_mtx); // Khóa KCP nội bộ
+            std::lock_guard<std::mutex> kcp_lock(*pair.second.kcp_mtx);
             ikcp_update(pair.second.kcp_cb, current_clock);
         }
     }

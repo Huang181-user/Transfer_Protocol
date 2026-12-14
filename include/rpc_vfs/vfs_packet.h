@@ -15,7 +15,10 @@ enum class VfsOpcode : uint8_t {
     OP_DELETE   = 0x06,
     OP_RENAME   = 0x07,
     OP_TRUNCATE = 0x08, 
-    OP_ERROR    = 0xFF
+    OP_ERROR    = 0xFF,
+    OP_LOGOUT   = 0xDD,
+    OP_EXIT      = 0xDE,
+    OP_DEATH_WARNING = 0xDE
 };
 
 // TRẢ LẠI NGUYÊN BẢN CHO V6.0

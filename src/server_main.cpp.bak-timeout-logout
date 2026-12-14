@@ -1,0 +1,289 @@
+
+#include "common/logger.h"
+#include "bridge/auth_bridge.h"
+#include <nlohmann/json.hpp>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <chrono>
+#include <vector>
+#include <mutex>
+#include <unordered_map>
+#include <sodium.h>
+#include <cstring>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <cstdlib>
+#include <algorithm>
+#include <cctype>
+#include <arpa/inet.h>
+
+using json = nlohmann::json;
+
+// Tailscale IPv4 addresses use 100.64.0.0/10. The peer address must also
+// match the client's advertised TS address; otherwise keep app CryptoBox on.
+static bool is_tailscale_ipv4(const std::string& ip) {
+    struct in_addr addr {};
+    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return false;
+    const uint32_t host = ntohl(addr.s_addr);
+    return (host & 0xFFC00000u) == 0x64400000u;
+}
+
+struct UserContext {
+    std::string username;
+    std::string shared_path;
+    std::string lan_ip;
+    std::string ts_ip;
+    uint64_t last_active;
+};
+
+static std::unordered_map<std::string, std::shared_ptr<UserContext>> g_session_cache;
+static std::mutex g_session_mtx;
+static json g_config;
+
+static std::string shell_quote(const std::string& value) {
+    std::string quoted = "'";
+    for (char c : value) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    quoted += "'";
+    return quoted;
+}
+
+extern "C" const char* cxx_get_username_by_ip(const char* ip) {
+    std::lock_guard<std::mutex> lock(g_session_mtx);
+    auto it = g_session_cache.find(ip);
+    if (it != g_session_cache.end()) {
+        it->second->last_active = time(NULL);
+        return strdup(it->second->username.c_str());
+    }
+    return nullptr;
+}
+
+std::string hash_sha256(const std::string& input) {
+    unsigned char hash[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(hash, (const unsigned char*)input.c_str(), input.length());
+    char hex[crypto_hash_sha256_BYTES * 2 + 1];
+    for(int i=0; i<crypto_hash_sha256_BYTES; i++) snprintf(hex + i*2, sizeof(hex) - i*2, "%02x", hash[i]);
+    return std::string(hex);
+}
+
+std::string extract_field(const std::string& payload, const std::string& key) {
+    size_t pos = payload.find(key + ":");
+    if (pos == std::string::npos) return "";
+    pos += key.length() + 1;
+    size_t end = payload.find("|", pos);
+    if (end == std::string::npos) end = payload.length();
+    
+    std::string val = payload.substr(pos, end - pos);
+    val.erase(std::remove_if(val.begin(), val.end(), [](unsigned char c) { 
+        return std::iscntrl(c); 
+    }), val.end());
+    return val;
+}
+
+extern "C" void zhiauth_send_death_warning_to_user(const char* username);
+
+void send_death_warning(const std::string& username) {
+    zhiauth_send_death_warning_to_user(username.c_str());
+}
+
+extern "C" const char* cxx_on_msquic_auth(const char* payload, const char* remote_ip) {
+    std::string p(payload);
+    if (p == "AUTH_REQ|PING") {
+        std::lock_guard<std::mutex> lock(g_session_mtx);
+        auto it = g_session_cache.find(remote_ip);
+        if (it != g_session_cache.end()) {
+            it->second->last_active = time(NULL);
+            return strdup("PONG");
+        }
+        return strdup("AUTH_FAILED");
+    }
+
+    std::string salt = g_config["security"]["hash_salt"].get<std::string>();
+
+    if (p.find("AUTH_REQ|") == 0 || p.find("ROAM_REQ|") == 0) {
+        std::string user = extract_field(p, "USER");
+        std::string pass = extract_field(p, "PASS");
+        std::string lan = extract_field(p, "LAN");
+        std::string ts = extract_field(p, "TS");
+        std::string hwid = extract_field(p, "HWID");
+        std::string token = extract_field(p, "TOKEN");
+        const bool client_supports_crypto_mode = extract_field(p, "APP_CRYPTO_MODE") == "1";
+        const std::string peer_ip = remote_ip ? remote_ip : "";
+        const bool verified_tailscale_route =
+            !peer_ip.empty() && ts == peer_ip && is_tailscale_ipv4(peer_ip);
+        // Fail closed: old clients and unverified routes keep CryptoBox enabled.
+        const bool app_crypto_enabled =
+            !(client_supports_crypto_mode && verified_tailscale_route);
+        ZHI_LOG_INFO("[APP-CRYPTO][AUTH-DECISION] peer=" + peer_ip +
+                     " advertised_ts=" + ts +
+                     " capability=" + std::string(client_supports_crypto_mode ? "v1" : "legacy") +
+                     " verified_ts=" + std::string(verified_tailscale_route ? "yes" : "no") +
+                     " kcp_crypto=" + std::string(app_crypto_enabled ? "ON" : "OFF"));
+
+        std::string hashed_pass = pass.empty() ? "" : hash_sha256(pass + salt);
+        std::string hashed_token = token.empty() ? "" : hash_sha256(token + salt);
+
+        ZHI_LOG_INFO("[AUTH-GATEWAY] 📩 Nhận gói [" + p.substr(0, 8) + "] từ IP=" + std::string(remote_ip) + " | USER=" + user + " | LAN=" + lan + " | TS=" + ts + " | HWID=" + hwid);
+
+        const char* res = zhiauth_authenticate_and_trigger(user.c_str(), hashed_pass.c_str(), lan.c_str(), ts.c_str(), hwid.c_str(), hashed_token.c_str(), app_crypto_enabled ? 1 : 0);
+        std::string res_str = res;
+
+        if (res_str.find("1|") == 0) {
+            size_t first = res_str.find('|');
+            size_t second = res_str.find('|', first + 1);
+            std::string dbUser = res_str.substr(first + 1, second - first - 1);
+            std::string dbPath = res_str.substr(second + 1);
+
+            std::string uds_path = "/home/huang/zhiauth/run/zhiauth_kcp_" + dbUser + ".sock";
+            int test_sock = socket(AF_UNIX, SOCK_STREAM, 0);
+            struct sockaddr_un addr; memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX; strncpy(addr.sun_path, uds_path.c_str(), sizeof(addr.sun_path) - 1);
+            bool is_alive = (connect(test_sock, (struct sockaddr*)&addr, sizeof(addr)) == 0);
+            close(test_sock);
+
+            if (!is_alive) {
+                remove(uds_path.c_str());
+                std::string log_path = "/home/huang/zhiauth/logs/worker_" + dbUser + ".log";
+                std::string cmd = "sudo -n -u " + shell_quote(dbUser) +
+                    " /usr/local/bin/zhiauth_kcp_worker " + shell_quote(uds_path) +
+                    " " + shell_quote(dbPath) + " > " + shell_quote(log_path) +
+                    " 2>&1 &";
+                system(cmd.c_str());
+                ZHI_LOG_INFO("[MULTI-CLIENT] 🚀 Đã khởi chạy KCP Worker cho user: " + dbUser + " tại socket: " + uds_path);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_session_mtx);
+                auto ctx = std::make_shared<UserContext>(UserContext{dbUser, dbPath, lan, ts, (uint64_t)time(NULL)});
+                if (!lan.empty() && lan != "NONE") g_session_cache[lan] = ctx;
+                if (!ts.empty() && ts != "NONE") g_session_cache[ts] = ctx;
+                g_session_cache[remote_ip] = ctx;
+            }
+
+            int quic_port = g_config["network"]["quic_data_port"].get<int>();
+            int kcp_port = g_config["network"]["kcp_data_port"].get<int>();
+
+            char resp[512];
+            snprintf(resp, sizeof(resp), "AUTH_SUCCESS|%s|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+                dbPath.c_str(), quic_port, kcp_port,
+                g_config["kcp_tuning"]["nodelay"].get<int>(), g_config["kcp_tuning"]["interval"].get<int>(),
+                g_config["kcp_tuning"]["resend"].get<int>(), g_config["kcp_tuning"]["nc"].get<int>(),
+                g_config["kcp_tuning"]["snd_wnd"].get<int>(), g_config["kcp_tuning"]["rcv_wnd"].get<int>(),
+                app_crypto_enabled ? 1 : 0
+            );
+            return strdup(resp);
+        }
+        ZHI_LOG_WARN("[AUTH-GATEWAY] ⛔ Từ chối yêu cầu [" + p.substr(0, 8) + "] từ IP: " + std::string(remote_ip));
+    }
+
+    if (p.find("LOGOUT_REQ|") == 0) {
+        std::string token = extract_field(p, "TOKEN");
+        std::string hashed_token = token.empty() ? "" : hash_sha256(token + salt);
+        std::string lan_to_close = "", ts_to_close = "";
+        std::string target_user = "";
+
+        {
+            std::lock_guard<std::mutex> lock(g_session_mtx);
+            auto it = g_session_cache.find(remote_ip);
+            if (it != g_session_cache.end()) {
+                lan_to_close = it->second->lan_ip;
+                ts_to_close = it->second->ts_ip;
+                target_user = it->second->username;
+                for (auto sit = g_session_cache.begin(); sit != g_session_cache.end(); ) {
+                    if (sit->second->username == target_user) sit = g_session_cache.erase(sit);
+                    else ++sit;
+                }
+            }
+        }
+        
+        zhiauth_revoke_access(remote_ip, hashed_token.c_str());
+        if (!lan_to_close.empty() && lan_to_close != remote_ip && lan_to_close != "NONE") zhiauth_revoke_access(lan_to_close.c_str(), "");
+        if (!ts_to_close.empty() && ts_to_close != remote_ip && ts_to_close != "NONE") zhiauth_revoke_access(ts_to_close.c_str(), "");
+        
+        if (!target_user.empty()) {
+            std::string cmd = "sudo pkill -9 -u " + target_user + " -f zhiauth_kcp_worker";
+            system(cmd.c_str());
+            remove(("/home/huang/zhiauth/run/zhiauth_kcp_" + target_user + ".sock").c_str());
+        }
+
+        ZHI_LOG_INFO("[AUTH-GATEWAY] 👋 User tại IP " + std::string(remote_ip) + " đã đăng xuất (signed out). Triệt tiêu tiến trình KCP Worker.");
+        return strdup("signed out");
+    }
+
+    return strdup("AUTH_FAILED");
+}
+
+void watchdog_loop() {
+    int timeout_sec = g_config["security"]["session_timeout_seconds"].is_number() ? 
+                      g_config["security"]["session_timeout_seconds"].get<int>() : 120;
+    
+    ZHI_LOG_INFO("[WATCHDOG] Chó canh gác C++ đã thức giấc (Tuần tra mỗi 30s | Timeout cấu hình: " + std::to_string(timeout_sec) + "s)");
+    
+    while(true) {
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        uint64_t now = time(NULL);
+        std::unordered_map<std::string, std::string> to_kill;
+        
+        {
+            std::lock_guard<std::mutex> lock(g_session_mtx);
+            for (auto it = g_session_cache.begin(); it != g_session_cache.end(); ++it) {
+                uint64_t kcp_lan = zhiauth_check_kcp_active(it->second->lan_ip.c_str());
+                uint64_t kcp_ts = zhiauth_check_kcp_active(it->second->ts_ip.c_str());
+                uint64_t last_act = it->second->last_active;
+                
+                if (kcp_lan > last_act) last_act = kcp_lan;
+                if (kcp_ts > last_act) last_act = kcp_ts;
+                
+                if (now - last_act > timeout_sec) {
+                    to_kill[it->second->username] = it->second->shared_path;
+                }
+            }
+        }
+        
+        for (const auto& kv : to_kill) {
+            ZHI_LOG_WARN("[WATCHDOG-ALERT] Mất tín hiệu user '" + kv.first + "' quá " + std::to_string(timeout_sec) + "s (timed out). Kích hoạt Cảnh báo tử thần, đợi 3s trước khi đóng NFTables và hủy Worker!");
+            
+            // 🔥 BƯỚC 1: Bắn Cảnh báo tử thần ĐỘC QUYỀN (OP_DEATH_WARNING) về Client
+            send_death_warning(kv.first);
+
+            // 🔥 BƯỚC 2: Đợi 3 giây cho Client tự văng App
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            
+            // 🔥 BƯỚC 3: ĐÁ VĂNG WORKER PROCESS & DỌN DẸP RULE TƯỜNG LỬA
+            std::string cmd = "sudo pkill -9 -u " + kv.first + " -f zhiauth_kcp_worker";
+            system(cmd.c_str());
+            remove(("/home/huang/zhiauth/run/zhiauth_kcp_" + kv.first + ".sock").c_str());
+
+            std::lock_guard<std::mutex> lock(g_session_mtx);
+            for (auto it = g_session_cache.begin(); it != g_session_cache.end(); ) {
+                if (it->second->username == kv.first) {
+                    if (it->second->lan_ip != "NONE") zhiauth_revoke_access(it->second->lan_ip.c_str(), "");
+                    if (it->second->ts_ip != "NONE") zhiauth_revoke_access(it->second->ts_ip.c_str(), "");
+                    it = g_session_cache.erase(it);
+                } else { ++it; }
+            }
+            ZHI_LOG_INFO("[WATCHDOG] 🧹 Đã thu hồi toàn bộ Rule Port mở động và triệt tiêu tiến trình Worker của user: " + kv.first);
+        }
+    }
+}
+
+int main() {
+    std::ifstream f("/home/huang/zhiauth/config/config.json");
+    if (!f.is_open()) return 1;
+    g_config = json::parse(f);
+    ZHI_LOG_INFO("🚀 ZHIAUTH PURE C++ DAEMON v6.0 - TỐI ĐA HÓA SỨC MẠNH VẬT LÝ");
+    std::string db_path = "/home/huang/zhiauth/" + g_config["paths"]["database"].get<std::string>();
+    std::string master_key = g_config["security"]["master_sym_key"].get<std::string>();
+    std::string crt_path = "/home/huang/zhiauth/config/zhiserver.tailc979c1.ts.net.crt";
+    std::string key_path = "/home/huang/zhiauth/config/zhiserver.tailc979c1.ts.net.key";
+    
+    zhiauth_core_init(db_path.c_str(), master_key.c_str(), g_config["network"]["auth_port"].get<int>(), g_config["network"]["kcp_data_port"].get<int>(), g_config["network"]["quic_data_port"].get<int>(), crt_path.c_str(), key_path.c_str(), g_config["kcp_tuning"]["nodelay"].get<int>(), g_config["kcp_tuning"]["interval"].get<int>(), g_config["kcp_tuning"]["resend"].get<int>(), g_config["kcp_tuning"]["nc"].get<int>(), g_config["kcp_tuning"]["snd_wnd"].get<int>(), g_config["kcp_tuning"]["rcv_wnd"].get<int>());
+
+    std::thread watchdog(watchdog_loop);
+    watchdog.join(); 
+    return 0;
+}

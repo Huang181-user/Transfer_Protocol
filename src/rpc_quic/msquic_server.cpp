@@ -7,8 +7,8 @@
 #include <filesystem>
 #include <arpa/inet.h>
 
-extern "C" const char* go_on_msquic_auth(const char* payload, const char* remote_ip);
-extern "C" const char* go_get_username_by_ip(const char* ip);
+extern "C" const char* cxx_on_msquic_auth(const char* payload, const char* remote_ip);
+extern "C" const char* cxx_get_username_by_ip(const char* ip);
 
 const QUIC_BUFFER ALPN_BUFFER = { sizeof("zhiauth-rpc") - 1, (uint8_t*)"zhiauth-rpc" };
 static const QUIC_API_TABLE* MsQuic = nullptr;
@@ -35,7 +35,7 @@ bool MsQuicServer::initialize(uint16_t auth_port, uint16_t data_port, const std:
     memset(&Settings, 0, sizeof(Settings));
     Settings.PeerBidiStreamCount = 1000; Settings.IsSet.PeerBidiStreamCount = 1;
     Settings.IdleTimeoutMs = 120000; Settings.IsSet.IdleTimeoutMs = 1;
-    // 🔥 THUỐC CHỐNG NGỦ GẬT NẰM Ở ĐÂY: Ép MsQUIC tự bắn Ping mỗi 15 giây giữ mạng luôn thông!
+    // Ép MsQUIC tự bắn Ping mỗi 15 giây giữ mạng luôn thông
     Settings.KeepAliveIntervalMs = 15000; Settings.IsSet.KeepAliveIntervalMs = 1; 
     MsQuic->ConfigurationOpen(Registration, &ALPN_BUFFER, 1, &Settings, sizeof(Settings), nullptr, &Configuration);
 
@@ -62,6 +62,7 @@ bool MsQuicServer::initialize(uint16_t auth_port, uint16_t data_port, const std:
     MsQuic->ListenerOpen(Registration, DataListenerCallback, nullptr, &DataListener);
     MsQuic->ListenerStart(DataListener, &ALPN_BUFFER, 1, &DataAddr);
 
+    ZHI_LOG_INFO("[MSQUIC-SERVER] Initialized Auth Listener (Port " + std::to_string(auth_port) + ") & Data Listener (Port " + std::to_string(data_port) + ")");
     return true;
 }
 
@@ -76,13 +77,22 @@ void MsQuicServer::shutdown() {
 QUIC_STATUS QUIC_API MsQuicServer::AuthStreamCallback(HQUIC Stream, void* Context, QUIC_STREAM_EVENT* Event) {
     auto ctx = static_cast<StreamContext*>(Context);
     if (Event->Type == QUIC_STREAM_EVENT_RECEIVE) {
-        for (uint32_t i = 0; i < Event->RECEIVE.BufferCount; ++i) ctx->buffer.insert(ctx->buffer.end(), Event->RECEIVE.Buffers[i].Buffer, Event->RECEIVE.Buffers[i].Buffer + Event->RECEIVE.Buffers[i].Length);
-        std::string payload_str(ctx->buffer.begin(), ctx->buffer.end());
-        const char* go_res = go_on_msquic_auth(payload_str.c_str(), ctx->remote_ip.c_str());
-        if (go_res) {
-            std::string res_str = go_res; free((void*)go_res);
-            QUIC_BUFFER* qb = new QUIC_BUFFER; qb->Buffer = new uint8_t[res_str.length()]; memcpy(qb->Buffer, res_str.data(), res_str.length()); qb->Length = res_str.length();
-            MsQuic->StreamSend(Stream, qb, 1, QUIC_SEND_FLAG_FIN, qb);
+        for (uint32_t i = 0; i < Event->RECEIVE.BufferCount; ++i) {
+            ctx->buffer.insert(ctx->buffer.end(), Event->RECEIVE.Buffers[i].Buffer, Event->RECEIVE.Buffers[i].Buffer + Event->RECEIVE.Buffers[i].Length);
+        }
+        
+        // 🔥 ÉP CHỜ NHẬN ĐỦ 100% GÓI TIN AUTH (CÓ CỜ FIN) MỚI ĐƯA VÀO XÁC THỰC
+        if (Event->RECEIVE.Flags & QUIC_RECEIVE_FLAG_FIN) {
+            std::string payload_str(ctx->buffer.begin(), ctx->buffer.end());
+            ZHI_LOG_DEBUG("[MSQUIC-AUTH] Received complete FIN packet (" + std::to_string(ctx->buffer.size()) + " bytes) from IP: " + ctx->remote_ip);
+            const char* go_res = cxx_on_msquic_auth(payload_str.c_str(), ctx->remote_ip.c_str());
+            if (go_res) {
+                std::string res_str = go_res; free((void*)go_res);
+                QUIC_BUFFER* qb = new QUIC_BUFFER; qb->Buffer = new uint8_t[res_str.length()]; memcpy(qb->Buffer, res_str.data(), res_str.length()); qb->Length = res_str.length();
+                MsQuic->StreamSend(Stream, qb, 1, QUIC_SEND_FLAG_FIN, qb);
+            } else {
+                MsQuic->StreamShutdown(Stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
+            }
         }
     } else if (Event->Type == QUIC_STREAM_EVENT_SEND_COMPLETE) {
         QUIC_BUFFER* qb = static_cast<QUIC_BUFFER*>(Event->SEND_COMPLETE.ClientContext);
@@ -143,12 +153,12 @@ QUIC_STATUS QUIC_API MsQuicServer::DataStreamCallback(HQUIC Stream, void* Contex
             if (ctx->buffer.size() > 7 && memcmp(ctx->buffer.data(), "FS_CMD|", 7) == 0) {
                 ctx->buffer.erase(ctx->buffer.begin(), ctx->buffer.begin() + 7);
             }
-            const char* go_usr = go_get_username_by_ip(ctx->remote_ip.c_str());
+            const char* go_usr = cxx_get_username_by_ip(ctx->remote_ip.c_str());
             if (!go_usr) { 
                 MsQuic->StreamShutdown(Stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0); 
                 return QUIC_STATUS_SUCCESS; 
             }
-            std::string uds_path = "/tmp/zhiauth_kcp_" + std::string(go_usr) + ".sock";
+            std::string uds_path = "/home/huang/zhiauth/run/zhiauth_kcp_" + std::string(go_usr) + ".sock";
             free((void*)go_usr);
             std::thread(&MsQuicServer::ProxyUdsTask, Stream, uds_path, ctx->buffer).detach();
         }

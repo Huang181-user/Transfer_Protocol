@@ -1,3 +1,4 @@
+
 #include "rpc_vfs/vfs_packet.h"
 #include "rpc_vfs/vfs_io_worker.h"
 #include "common/logger.h"
@@ -7,9 +8,7 @@
 #include <iostream>
 #include <cstring>
 #include <vector>
-#include <filesystem>
 #include <thread>
-#include <fstream>
 #include <sys/stat.h>
 #include <algorithm>
 #include <cctype>
@@ -85,7 +84,7 @@ void handle_client_connection(int client_fd) {
 
             if (header->opcode == VfsOpcode::OP_STAT) {
                 struct stat st;
-                if (stat(target_path.c_str(), &st) == 0) {
+                if (VfsIoWorker::stat_path(target_path, st)) {
                     uint64_t size = st.st_size;
                     uint8_t is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
                     uint64_t mtime = st.st_mtime;
@@ -125,8 +124,7 @@ void handle_client_connection(int client_fd) {
                 std::vector<uint8_t> write_payload;
                 if (payload.size() > data_offset) write_payload.assign(payload.begin() + data_offset, payload.end());
                 ZHI_LOG_DEBUG("[OP_WRITE] Path: " + target_path + " | Offset: " + std::to_string(header->offset) + " | Size: " + std::to_string(write_payload.size()));
-                if (!std::filesystem::exists(target_path)) { std::ofstream touch_file(target_path, std::ios::app | std::ios::binary); touch_file.close(); }
-                if (!write_payload.empty()) { if (!VfsIoWorker::write_block(target_path, header->offset, write_payload)) resp_opcode = VfsOpcode::OP_ERROR; }
+                if (!VfsIoWorker::write_block(target_path, header->offset, write_payload)) resp_opcode = VfsOpcode::OP_ERROR;
 
             } else if (header->opcode == VfsOpcode::OP_RENAME) {
                 size_t data_offset = sizeof(VfsPacketHeader) + header->path_len;
@@ -136,7 +134,7 @@ void handle_client_connection(int client_fd) {
                     if (!check_and_lock(target_path, client_id) || !check_and_lock(new_path, client_id)) {
                         resp_opcode = VfsOpcode::OP_ERROR;
                     } else {
-                        try { if (std::filesystem::exists(new_path)) std::filesystem::remove_all(new_path); std::filesystem::rename(target_path, new_path); } catch (...) { resp_opcode = VfsOpcode::OP_ERROR; }
+                        if (!VfsIoWorker::rename_path(target_path, new_path)) resp_opcode = VfsOpcode::OP_ERROR;
                         unlock_file(target_path, client_id); unlock_file(new_path, client_id);
                     }
                     ZHI_LOG_INFO("[OP_RENAME] " + target_path + " -> " + new_path);
@@ -144,16 +142,19 @@ void handle_client_connection(int client_fd) {
 
             } else if (header->opcode == VfsOpcode::OP_TRUNCATE) {
                 ZHI_LOG_DEBUG("[OP_TRUNCATE] Path: " + target_path + " | New Size: " + std::to_string(header->offset));
-                try { if (!std::filesystem::exists(target_path)) { std::ofstream touch_file(target_path, std::ios::out | std::ios::binary); touch_file.close(); } std::filesystem::resize_file(target_path, header->offset); } catch (...) { resp_opcode = VfsOpcode::OP_ERROR; }
+                if (!VfsIoWorker::truncate_file(target_path, header->offset)) resp_opcode = VfsOpcode::OP_ERROR;
 
             } else if (header->opcode == VfsOpcode::OP_MKDIR) {
                 ZHI_LOG_INFO("[OP_MKDIR] Path: " + target_path);
-                try { std::filesystem::create_directories(target_path); } catch (...) { resp_opcode = VfsOpcode::OP_ERROR; }
+                if (!VfsIoWorker::mkdir_path(target_path)) resp_opcode = VfsOpcode::OP_ERROR;
 
             } else if (header->opcode == VfsOpcode::OP_DELETE) {
                 ZHI_LOG_INFO("[OP_DELETE] Path: " + target_path);
                 if (!check_and_lock(target_path, client_id)) { resp_opcode = VfsOpcode::OP_ERROR; } 
-                else { try { std::filesystem::remove_all(target_path); unlock_file(target_path, client_id); } catch (...) { resp_opcode = VfsOpcode::OP_ERROR; } }
+                else {
+                    if (!VfsIoWorker::delete_path(target_path)) resp_opcode = VfsOpcode::OP_ERROR;
+                    unlock_file(target_path, client_id);
+                }
             }
 
             auto end_time = std::chrono::high_resolution_clock::now();
@@ -175,8 +176,11 @@ void handle_client_connection(int client_fd) {
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) return 1;
+    if (argc < 3) return 1;
     std::string uds_path = argv[1];
+    std::string shared_root = argv[2];
+    if (!VfsIoWorker::init(shared_root)) return 1;
+
     int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
