@@ -214,7 +214,7 @@ QUIC_STATUS QUIC_API MsQuicClient::RpcStreamCallback(HQUIC Stream, void* Context
     return QUIC_STATUS_SUCCESS;
 }
 
-std::vector<uint8_t> MsQuicClient::send_vfs_sync(const std::vector<uint8_t>& payload, uint32_t req_id) {
+std::vector<uint8_t> MsQuicClient::send_vfs_sync(const std::vector<uint8_t>& payload, uint32_t req_id, int timeout_sec) {
     auto prom = std::make_shared<std::promise<std::vector<uint8_t>>>();
     auto fut = prom->get_future();
     { std::lock_guard<std::mutex> lock(g_msquic_rpc_mtx); g_msquic_rpc_map[req_id] = prom; }
@@ -234,7 +234,7 @@ std::vector<uint8_t> MsQuicClient::send_vfs_sync(const std::vector<uint8_t>& pay
     }
 
     try {
-        if (fut.wait_for(std::chrono::seconds(8)) == std::future_status::ready) return fut.get();
+        if (fut.wait_for(std::chrono::seconds(timeout_sec > 0 ? timeout_sec : 15)) == std::future_status::ready) return fut.get();
     } catch (...) {
         return {};
     }

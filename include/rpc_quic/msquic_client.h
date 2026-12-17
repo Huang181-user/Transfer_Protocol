@@ -13,7 +13,7 @@ public:
     static void shutdown();
     static std::string auth_sync(const std::string& payload, int timeout_sec = 5);
     
-    static std::vector<uint8_t> send_vfs_sync(const std::vector<uint8_t>& payload, uint32_t req_id);
+    static std::vector<uint8_t> send_vfs_sync(const std::vector<uint8_t>& payload, uint32_t req_id, int timeout_sec = 15);
     static bool send_vfs_async(const std::vector<uint8_t>& payload, uint32_t req_id);
 private:
     static QUIC_STATUS QUIC_API RpcStreamCallback(HQUIC Stream, void* Context, QUIC_STREAM_EVENT* Event);

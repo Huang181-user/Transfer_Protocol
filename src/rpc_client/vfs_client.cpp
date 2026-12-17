@@ -240,7 +240,7 @@ void VfsClient::kcp_update_loop() {
     }
 }
 
-std::vector<uint8_t> VfsClient::send_rpc_sync(const std::vector<uint8_t>& payload, uint32_t req_id) {
+std::vector<uint8_t> VfsClient::send_rpc_sync(const std::vector<uint8_t>& payload, uint32_t req_id, int timeout_override_sec) {
     auto ctx = std::make_shared<RpcContext>();
     { std::lock_guard<std::mutex> lock(rpc_map_mutex_); rpc_map_[req_id] = ctx; }
 
@@ -262,6 +262,8 @@ std::vector<uint8_t> VfsClient::send_rpc_sync(const std::vector<uint8_t>& payloa
             is_ping = true;
         }
     }
+
+    if (timeout_override_sec > 0) timeout_limit = timeout_override_sec;
 
     std::vector<uint8_t> encrypted;
     if (encode_app_payload(fixed_payload, sym_key_, use_app_crypto_.load(), encrypted)) {

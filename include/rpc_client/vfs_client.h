@@ -25,7 +25,7 @@ public:
     bool start();
     void stop();
     void update_server_endpoint(const std::string& new_server_ip, uint16_t new_port, bool app_crypto_enabled, int route_mtu = -1);
-    std::vector<uint8_t> send_rpc_sync(const std::vector<uint8_t>& payload, uint32_t req_id);
+    std::vector<uint8_t> send_rpc_sync(const std::vector<uint8_t>& payload, uint32_t req_id, int timeout_override_sec = 0);
     void send_rpc_async(const std::vector<uint8_t>& payload, uint32_t req_id);
     
     static int kcp_output_callback(const char* buf, int len, ikcpcb* kcp, void* user);
